@@ -133,6 +133,8 @@ export class ImageGenerationRequestError extends Error {
 }
 
 type ImageGenerationInput = {
+  beforeDispatch?: () => void;
+  backgroundFill?: import('@/lib/image-background-fill').BackgroundFillInput;
   submission?: ImageSubmission;
   signal?: AbortSignal;
   onQueueState?: ImageQueueOptions['onState'];
@@ -210,6 +212,7 @@ async function executeImageGeneration(input: ImageGenerationInput) {
   const projectId = input.projectId || (typeof window === 'undefined' ? null : new URLSearchParams(window.location.search).get('id'));
   if (typeof window !== 'undefined' && !projectId) throw new Error('请等待项目显示“已保存”后再生成图片');
   const uploadedReferenceImages = await uploadReferenceImages(referenceImages);
+  input.beforeDispatch?.();
 
   const response = await authedFetch('/api/generate-image', {
     method: 'POST',
@@ -219,6 +222,7 @@ async function executeImageGeneration(input: ImageGenerationInput) {
     body: JSON.stringify({
       requestId, projectId, generatorId: input.generatorId, taskSource: input.taskSource, submission: input.submission,
       expectedPrice: input.expectedPrice,
+      backgroundFill: input.backgroundFill,
       prompt: finalPrompt,
       resolution,
       aspectRatio,
@@ -603,7 +607,7 @@ export function useCanvasGeneration({
   );
 
   const handleConnectFlow = useCallback(
-    (sourceElement: CanvasElement) => {
+    (sourceElement: CanvasElement, edit?: { prompt: string; versionId: string }) => {
       if (!sourceElement.content) return;
 
       const spacing = 120;
@@ -618,6 +622,8 @@ export function useCanvasGeneration({
         width: sourceElement.width || 400,
         height: sourceElement.height || 400,
         referenceImageId: sourceElement.id,
+        referenceImageVersionId: edit?.versionId,
+        prompt: edit?.prompt,
         linkedElements: [sourceElement.id, connectorId],
       };
 
@@ -627,6 +633,7 @@ export function useCanvasGeneration({
         x: 0,
         y: 0,
         connectorFrom: sourceElement.id,
+        connectorFromVersionId: edit?.versionId,
         connectorTo: generatorId,
         connectorSourcePort: 'image-out',
         connectorTargetPort: 'reference-in',
@@ -659,7 +666,10 @@ export function useCanvasGeneration({
 
   const handleGenerateFromImage = useCallback(
     (sourceImage: CanvasElement) => {
-      handleConnectFlow(sourceImage);
+      const edit = sourceImage.type === 'image-generator' && sourceImage.content
+        ? { prompt: sourceImage.content, versionId: sourceImage.activeImageVersionId || sourceImage.id }
+        : undefined;
+      handleConnectFlow(sourceImage, edit);
     },
     [handleConnectFlow]
   );

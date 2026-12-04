@@ -3,7 +3,7 @@
 import { useMemo, useState } from 'react';
 import type { CanvasElement } from './CanvasArea';
 
-const COLORS = [
+export const CANVAS_PIN_COLORS = [
   { id: 'F0606B', hex: '#F0606B', name: '红色' },
   { id: 'F4A14B', hex: '#F4A14B', name: '橙色' },
   { id: 'EDC63D', hex: '#EDC63D', name: '黄色' },
@@ -30,14 +30,15 @@ export function CanvasPinBar({ elements, selectedIds, scale, viewportWidth, view
     const selectedSet = new Set(selectedIds);
     return elements.filter((element) => element.type !== 'connector' && selectedSet.has(element.id));
   }, [elements, selectedIds]);
-  const groups = useMemo(() => COLORS.flatMap((color) => {
+  const groups = useMemo(() => CANVAS_PIN_COLORS.flatMap((color) => {
     const nodes = elements.filter((element) => element.type !== 'connector' && element.colorPins?.includes(color.id));
     if (!nodes.length) return [];
     return [{ color, nodes, name: nodes.find((node) => node.colorPinLabels?.[color.id])?.colorPinLabels?.[color.id] || color.name }];
   }), [elements]);
   const activeGroup = groups.find((group) => group.color.id === activeColor);
+  const showMarkingTools = selected.length > 0 && !(selected.length === 1 && selected[0].type === 'image');
 
-  if (!selected.length && !groups.length) return null;
+  if (!showMarkingTools && !groups.length) return null;
 
   const toggleColor = (colorId: string) => {
     const allMarked = selected.every((node) => node.colorPins?.includes(colorId));
@@ -71,11 +72,11 @@ export function CanvasPinBar({ elements, selectedIds, scale, viewportWidth, view
     setActiveColor(null);
   };
 
-  return <div className="pointer-events-auto absolute left-1/2 top-3 z-[135] flex max-w-[min(90vw,760px)] -translate-x-1/2 flex-col items-center gap-2" onMouseDown={(event) => event.stopPropagation()} onWheel={(event) => event.stopPropagation()}>
-    <div className="flex max-w-full flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-white/15 bg-slate-950/85 px-2.5 py-1.5 text-white shadow-xl backdrop-blur-xl">
-      {selected.length > 0 && <>
+  return <div className="pointer-events-auto absolute left-1/2 top-3 z-[135] flex w-max max-w-[min(90vw,760px)] -translate-x-1/2 flex-col items-center gap-2" onMouseDown={(event) => event.stopPropagation()} onWheel={(event) => event.stopPropagation()}>
+    <div className={`flex max-w-full items-center gap-1.5 rounded-2xl border border-white/15 bg-slate-950/85 px-2.5 py-1.5 text-white shadow-xl backdrop-blur-xl ${showMarkingTools ? 'flex-wrap justify-center' : 'overflow-x-auto [scrollbar-width:thin]'}`}>
+      {showMarkingTools && <>
         <span className="px-1 text-[11px] text-white/70">标记 {selected.length} 项</span>
-        {COLORS.map((color) => {
+        {CANVAS_PIN_COLORS.map((color) => {
           const allMarked = selected.every((node) => node.colorPins?.includes(color.id));
           return <button key={color.id} type="button" title={`${allMarked ? '移除' : '添加'}${color.name}标签`} aria-label={`${allMarked ? '移除' : '添加'}${color.name}标签`} aria-pressed={allMarked}
             onClick={() => toggleColor(color.id)} className={`flex h-7 w-7 items-center justify-center rounded-lg border ${allMarked ? 'border-white bg-white/20' : 'border-transparent hover:bg-white/10'}`}>
@@ -86,8 +87,8 @@ export function CanvasPinBar({ elements, selectedIds, scale, viewportWidth, view
       </>}
       {groups.map((group) => <button key={group.color.id} type="button" title={`${group.name} · ${group.nodes.length} 个节点`} aria-expanded={activeColor === group.color.id}
         onClick={() => { setActiveColor((current) => current === group.color.id ? null : group.color.id); setDraftName(group.name); }}
-        className={`flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] ${activeColor === group.color.id ? 'bg-white/20' : 'hover:bg-white/10'}`}>
-        <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: group.color.hex }} />{group.name}<span className="text-white/50">{group.nodes.length}</span>
+        className={`flex max-w-44 shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] ${activeColor === group.color.id ? 'bg-white/20' : 'hover:bg-white/10'}`}>
+        <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: group.color.hex }} /><span className="truncate">{group.name}</span><span className="text-white/50">{group.nodes.length}</span>
       </button>)}
     </div>
     {activeGroup && <div className="w-72 rounded-xl border border-white/15 bg-slate-950/95 p-3 text-white shadow-2xl backdrop-blur-xl">

@@ -1,6 +1,12 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  outputFileTracingIncludes: {
+    '/api/image-layer-decomposition': [
+      './scripts/audit-layer-pricing.mjs', './scripts/comfly-layer-price-evidence.mjs',
+      './scripts/comfly-pricing-state.mjs', './scripts/audit-gateway-image-pricing.py',
+    ],
+  },
   async redirects() {
     return [
       {

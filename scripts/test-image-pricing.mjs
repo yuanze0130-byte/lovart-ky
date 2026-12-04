@@ -34,6 +34,8 @@ try {
   pricing = await import(`${pathToFileURL(outputPath).href}?v=${Date.now()}`);
   assert.equal(pricing.IMAGE_POINTS_PER_COMFLY_UNIT, 15);
   assert.equal(quote('gpt-image-2-all').credits, 1);
+  assert.equal(quote('gpt-image-2').credits, 1);
+  assert.equal(quote('gpt-image-2').comflyCost, 0.06);
   for (const model of [
     'gpt-image-2.5-flare',
     'gpt-image-2.5-sunburst',

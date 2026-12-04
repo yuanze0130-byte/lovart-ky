@@ -28,7 +28,15 @@ try {
   assert.equal(pricing.POINTS_PER_COMFLY_UNIT, 15);
   assert.equal(credits({ modelId: 'doubao-seedance-2-0-260128', duration: 4 }), 63);
   assert.equal(credits({ modelId: 'doubao-seedance-2-0-260128', duration: 5 }), 79);
-  assert.equal(credits({ modelId: 'doubao-seedance-2-0-fast-260128', duration: 5 }), 71);
+  assert.equal(credits({ modelId: 'doubao-seedance-2-0-fast-260128', duration: 5 }), 79);
+  assert.equal(credits({ modelId: 'vidu-q4', duration: 5, resolution: '720p' }), 43);
+  assert.equal(credits({ modelId: 'vidu-q4', duration: 5, resolution: '540p' }), 20);
+  assert.equal(credits({ modelId: 'kling-video-v3', duration: 5, resolution: '720p', generateAudio: false }), 48);
+  assert.equal(credits({ modelId: 'kling-video-v3', duration: 5, resolution: '720p', generateAudio: true }), 71);
+  assert.equal(credits({ modelId: 'kling-video-v3', duration: 5, resolution: '1080p', generateAudio: false }), 63);
+  assert.equal(credits({ modelId: 'kling-video-v3', duration: 5, resolution: '1080p', generateAudio: true }), 95);
+  assert.equal(pricing.quoteVideoCredits({ ...base, modelId: 'vidu-q4', duration: 5, resolution: '720p' }).breakdown.upstreamCredits, 95);
+  assert.throws(() => pricing.quoteVideoCredits({ ...base, modelId: 'vidu-q4', duration: 17 }), { code: 'VIDEO_PRICE_UNAVAILABLE' });
   assert.equal(credits({ modelId: 'wan2.6-i2v', resolution: '720p', duration: 5 }), 48);
   assert.equal(credits({ modelId: 'wan2.6-i2v', resolution: '1080p', duration: 10 }), 158);
   assert.equal(credits({ modelId: 'kling-video-v2-6', generateAudio: false, duration: 5 }), 40);

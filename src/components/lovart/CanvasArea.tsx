@@ -7,7 +7,12 @@ import { CanvasImageNodeContent } from './CanvasImageNodeContent';
 import { getProviderLabel, getModelLabel } from '@/lib/canvas-generation-labels';
 import { ImageCompareNode } from './ImageCompareNode';
 import { CanvasPinBar } from './CanvasPinBar';
+import type { ImageSelectionPoint } from '@/lib/image-selection-mask';
+import type { ImageLayerProject } from './ImageLayerEditor';
+import type { DecomposeImageLayersOptions } from '@/lib/image-layer-task';
+import type { ColorGradeMode } from './ImageColorGrade';
 import { InpaintNode } from './InpaintNode';
+import { imageGenerationContract, type ExpectedGenerationPrice } from '@/lib/generation-contract';
 import { GlobalViewNode } from './GlobalViewNode';
 import { MotionTransferNode } from './MotionTransferNode';
 import { TableEditorNode } from './TableEditorNode';
@@ -213,11 +218,24 @@ export interface CanvasElement extends Record<string, Json | undefined> {
     imageCompareSplit?: number;
     imageCompareSwapped?: boolean;
     imageCompareMode?: 'slider' | 'sideBySide' | 'overlay' | 'tap';
+    imageAnnotations?: import('./ImageAnnotationEditor').ImageAnnotation[];
+    imageMarkers?: import('./ImageMarkerEditor').ImageMarker[];
+    imageLayerProject?: ImageLayerProject;
+    imageHighlighted?: boolean;
+    activeImageVersionId?: string;
     colorPins?: string[];
     colorPinLabels?: Record<string, string>;
     inpaintBrushSize?: number;
     inpaintFeather?: number;
     inpaintMask?: string;
+    inpaintErase?: boolean;
+    inpaintText?: string;
+    inpaintMove?: string;
+    inpaintOutpaint?: boolean;
+    inpaintBackgroundFill?: boolean;
+    inpaintEdit?: boolean;
+    inpaintRequestId?: string;
+    imageToolRequestId?: string;
     globalViewZoom?: number;
     globalViewOffsetX?: number;
     globalViewOffsetY?: number;
@@ -281,6 +299,7 @@ function getReviewRailToneClass(state: 'clean' | 'watch' | 'check') {
 }
 
 interface CanvasAreaProps {
+    imageRuns?: { ready: boolean; busyNodeIds: string[]; runStates: Record<string, string> };
     projectId?: string | null;
     scale: number;
     pan: { x: number; y: number };
@@ -311,12 +330,20 @@ interface CanvasAreaProps {
     onConnectFlow?: (element: CanvasElement) => void;
     onGeneratePanorama?: (element: CanvasElement) => void;
     onRemoveBackground?: (element: CanvasElement) => Promise<void>;
+    onDecomposeImageLayers?: (element: CanvasElement, options: DecomposeImageLayersOptions) => Promise<string>;
     onUpscale?: (element: CanvasElement, scale?: number) => Promise<void>;
+    onCreateInpaintSelection?: (image: CanvasElement, mask: string, backgroundFill?: boolean, edit?: import('./ImageExpansionEditor').ImageExpansion | import('./ImageMoveEditor').ImageMove | import('./ImageTextEditor').ImageTextEdit | { kind: 'erase' }) => void;
+    onFreeCrop?: (image: CanvasElement, outlines: ImageSelectionPoint[][]) => Promise<void>;
+    onSplitImageGrid?: (image: CanvasElement, rows: number, columns: number, options?: import('@/lib/image-grid').ImageGridOptions) => Promise<void>;
+    onReplaceImage?: (image: CanvasElement, file: File, signal: AbortSignal) => Promise<void>;
+    onCreateImageArtboard?: (image: CanvasElement) => CanvasElement | undefined;
+    onSaveImageLayerProject?: (image: CanvasElement, project: ImageLayerProject) => void;
+    onExportImageLayer?: (element: CanvasElement, png: string, width: number, height: number, name: string, action?: ColorGradeMode | 'annotation' | 'depth' | 'panorama-capture') => void;
     onCrop?: (
         element: CanvasElement,
         options: { x: number; y: number; width: number; height: number }
     ) => Promise<void>;
-    onInpaintGenerate?: (element: CanvasElement, input: { image: string; mask: string; prompt: string }) => Promise<void>;
+    onInpaintGenerate?: (element: CanvasElement, input: { image: string; mask: string; prompt: string; expectedPrice?: ExpectedGenerationPrice }) => Promise<void>;
     onGlobalViewCapture?: (element: CanvasElement, images: Array<{ content: string; label: string }>) => void;
     onMotionTransferComplete?: (element: CanvasElement, videoUrl: string) => Promise<void> | void;
     onVideoGeneratorComplete?: (element: CanvasElement, videoUrl: string) => Promise<void> | void;
@@ -364,6 +391,7 @@ function CanvasStopwatch() {
 }
 
 export function CanvasArea({
+    imageRuns,
     projectId,
     scale,
     pan,
@@ -393,8 +421,16 @@ export function CanvasArea({
     onConnectFlow,
     onGeneratePanorama,
     onRemoveBackground,
+    onDecomposeImageLayers,
     onUpscale,
     onCrop,
+    onReplaceImage,
+    onSaveImageLayerProject,
+    onCreateImageArtboard,
+    onExportImageLayer,
+    onSplitImageGrid,
+    onFreeCrop,
+    onCreateInpaintSelection,
     onInpaintGenerate,
     onGlobalViewCapture,
     onMotionTransferComplete,
@@ -1138,6 +1174,31 @@ export function CanvasArea({
 
     const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
     const selectedElement = useMemo(() => elements.find((el) => selectedIdSet.has(el.id)), [elements, selectedIdSet]);
+    const showSelectedToolbar = selectedIds.length === 1 && Boolean(selectedElement) && !isDragging && !isResizing && !isPanning && !isDrawing;
+    const useImageToolbarPlacement = showSelectedToolbar && selectedElement?.type === 'image' && viewportWidth > 0 && viewportHeight > 0;
+    const selectedToolbarRef = useRef<HTMLDivElement>(null);
+    const [imageToolbarSize, setImageToolbarSize] = useState({ width: 0, height: 0 });
+    useEffect(() => {
+        const toolbar = selectedToolbarRef.current;
+        if (!useImageToolbarPlacement || !toolbar || typeof ResizeObserver === 'undefined') return;
+        const observer = new ResizeObserver(([entry]) => {
+            const { width, height } = entry.contentRect;
+            setImageToolbarSize((current) => current.width === width && current.height === height ? current : { width, height });
+        });
+        observer.observe(toolbar);
+        return () => observer.disconnect();
+    }, [useImageToolbarPlacement]);
+    const toolbarAnchorX = ((selectedElement?.x ?? 0) + (selectedElement?.width ?? 0) / 2) * scale + pan.x;
+    const toolbarAnchorY = (selectedElement?.y ?? 0) * scale + pan.y;
+    const toolbarEdge = 8;
+    const toolbarHeader = 70;
+    const toolbarHeight = imageToolbarSize.height || 50;
+    const toolbarHalfWidth = Math.min(viewportWidth / 2, (imageToolbarSize.width || 410) / 2 + toolbarEdge);
+    const maxToolbarTop = Math.max(0, viewportHeight - toolbarHeight - toolbarEdge);
+    const toolbarTop = Math.max(Math.min(toolbarHeader, maxToolbarTop), Math.min(maxToolbarTop, toolbarAnchorY - toolbarHeight - 10));
+    const spaceAbove = toolbarTop - toolbarHeader - toolbarEdge;
+    const spaceBelow = viewportHeight - toolbarTop - toolbarHeight - toolbarEdge * 2;
+    const opensAbove = spaceBelow < Math.min(384, spaceAbove);
     const [activeVideoId, setActiveVideoId] = useState<string | null>(null);
     const isLowDetail = scale < 0.75;
     const elementById = useMemo(() => new Map(elements.map((element) => [element.id, element])), [elements]);
@@ -1612,18 +1673,25 @@ export function CanvasArea({
                     }}
                 />
             )}
-            {selectedIds.length === 1 && selectedElement && !isDragging && !isResizing && !isPanning && !isDrawing && selectedElement.type !== 'connector' && (
+            {showSelectedToolbar && selectedElement && selectedElement.type !== 'connector' && (
                 <div
+                    ref={useImageToolbarPlacement ? selectedToolbarRef : undefined}
+                    className={useImageToolbarPlacement ? 'w-max max-w-[calc(100vw-1rem)]' : undefined}
                     style={{
                         position: 'absolute',
-                        left: (selectedElement.x + (selectedElement.width || 0) / 2) * scale + pan.x,
-                        top: (selectedElement.y - 60) * scale + pan.y,
+                        maxWidth: useImageToolbarPlacement ? Math.max(1, viewportWidth - toolbarEdge * 2) : undefined,
+                        left: useImageToolbarPlacement ? Math.min(viewportWidth - toolbarHalfWidth, Math.max(toolbarHalfWidth, toolbarAnchorX)) : toolbarAnchorX,
+                        top: useImageToolbarPlacement ? toolbarTop : toolbarAnchorY - 60 * scale,
                         transform: 'translateX(-50%)',
                         zIndex: 100,
                     }}
                 >
                     <ContextToolbar
+                        key={`${projectId ?? 'local'}:${selectedElement.id}`}
                         element={selectedElement}
+                        projectId={projectId}
+                        imageRuns={imageRuns}
+                        imagePanel={useImageToolbarPlacement ? { opensAbove, maxHeight: Math.max(1, opensAbove ? spaceAbove : spaceBelow), maxWidth: Math.max(1, viewportWidth - toolbarEdge * 2) } : undefined}
                         canvasElements={elements}
                         onUpdate={onElementChange}
                         onDelete={onDelete}
@@ -1634,8 +1702,16 @@ export function CanvasArea({
                         onGeneratePanorama={onGeneratePanorama}
                         onDuplicate={handleDuplicate}
                         onRemoveBackground={onRemoveBackground}
+                        onDecomposeImageLayers={onDecomposeImageLayers}
                         onUpscale={onUpscale}
                         onCrop={onCrop}
+                        onReplaceImage={onReplaceImage}
+                        onSaveImageLayerProject={onSaveImageLayerProject}
+                        onCreateImageArtboard={onCreateImageArtboard}
+                        onExportImageLayer={onExportImageLayer}
+                        onSplitImageGrid={onSplitImageGrid}
+                        onFreeCrop={onFreeCrop}
+                        onCreateInpaintSelection={onCreateInpaintSelection}
                         onStartObjectAnnotation={onStartObjectAnnotation}
                     />
                 </div>
@@ -2304,6 +2380,9 @@ export function CanvasArea({
                                     return <MusicGeneratorNode element={el} connectedText={connectedText} referenceLabels={referenceLabels} onConfigChange={(updates) => onElementChange(el.id, updates)} onRunningChange={(running) => handleToolRunningChange(el.id, running)} onTaskUpdate={onMusicGeneratorTaskUpdate} />;
                                 })()}
 
+                                {el.type === 'image' && el.imageHighlighted && (
+                                    <div aria-hidden="true" className="pointer-events-none absolute -inset-1 z-20 rounded-[inherit] ring-2 ring-amber-400" />
+                                )}
                                 {Boolean(el.colorPins?.length) && <div className="pointer-events-none absolute -right-2 -top-2 z-30 flex gap-0.5 rounded-full border border-white/30 bg-slate-950/80 p-1 shadow-md" aria-label="节点颜色标签">
                                     {el.colorPins?.filter((pin) => /^[0-9a-f]{6}$/i.test(pin)).slice(0, 6).map((pin) => <span key={pin} className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: `#${pin}` }} />)}
                                 </div>}
@@ -2370,6 +2449,13 @@ export function CanvasArea({
 
                                 {el.type === 'inpaint' && (() => {
                                     const sourceImage = resolveConnectedNodeContentsFromIndex(el.id, 'image-in', connectedContentsIndex)[0];
+                                    let expectedPrice: ExpectedGenerationPrice | undefined;
+                                    if (el.inpaintBackgroundFill) {
+                                        try { expectedPrice = imageGenerationContract('nano-banana-pro', '1K', 2).expectedPrice; } catch { /* Pricing unavailable. */ }
+                                    }
+                                    const currentRun = el.inpaintRequestId && imageRuns?.runStates[el.inpaintRequestId];
+                                    const awaitingFill = Boolean(el.inpaintRequestId && currentRun !== 'failed' && currentRun !== 'succeeded');
+                                    const canSubmitFill = !el.inpaintBackgroundFill || Boolean(projectId && expectedPrice && imageRuns?.ready && !awaitingFill && !imageRuns.busyNodeIds.includes(el.id));
                                     return (
                                         <InpaintNode
                                             sourceImage={sourceImage}
@@ -2379,9 +2465,17 @@ export function CanvasArea({
                                             brushSize={el.inpaintBrushSize || 32}
                                             feather={el.inpaintFeather || 4}
                                             mask={el.inpaintMask}
+                                            outpaint={el.inpaintOutpaint}
+                                            move={Boolean(el.inpaintMove)}
+                                            textEdit={Boolean(el.inpaintText)}
+                                            localEdit={el.inpaintEdit}
+                                            expectedPrice={expectedPrice}
+                                            backgroundFill={el.inpaintBackgroundFill}
+                                            waitingForFill={awaitingFill || imageRuns?.busyNodeIds.includes(el.id)}
+                                            taskStatus={currentRun || undefined}
                                             onConfigChange={(updates) => onElementChange(el.id, updates)}
-                                            onGenerate={sourceImage && onInpaintGenerate
-                                                ? (input) => onInpaintGenerate(el, input)
+                                            onGenerate={sourceImage && onInpaintGenerate && canSubmitFill
+                                                ? (input) => onInpaintGenerate(el, { ...input, expectedPrice })
                                                 : undefined}
                                         />
                                     );

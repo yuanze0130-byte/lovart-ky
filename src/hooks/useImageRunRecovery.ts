@@ -4,8 +4,20 @@ import { authedFetch } from '@/lib/authed-fetch';
 import { getImageDimensions, getSmartDisplaySize } from '@/lib/imageSizing';
 import { isImageModelId } from '@/lib/image-models';
 import { containsImageResult } from '@/lib/image-versions';
+import { IMAGE_REMOVE_BACKGROUND_ACTION, IMAGE_UPSCALE_ACTION, isRecoverableImageToolAction } from '@/lib/image-cutout';
+import { applyImageBackgroundFill, type BackgroundFillInput } from '@/lib/image-background-fill';
+import { recoverDecomposedLayerProject } from '@/lib/image-layer-recovery';
+import type { ImageLayerProject } from '@/components/lovart/ImageLayerEditor';
 
-type Run = { request_id: string; status: string; created_at: string; result?: { imageData?: string; recovered?: boolean }; meta: { prompt?: string; generatorId?: string; modelVariant?: string; resolution?: string } };
+const maskedImageActions = {
+  inpaint: { kind: 'inpaint', label: '局部重绘' },
+  expand: { kind: 'outpaint', label: '智能扩图' },
+  move: { kind: 'move-object', label: '移动对象' },
+  text: { kind: 'text-edit', label: '文字编辑' },
+  erase: { kind: 'erase', label: '橡皮擦' },
+};
+
+type Run = { request_id: string; status: string; created_at: string; result?: { imageData?: string; recovered?: boolean; layerProject?: unknown }; meta: { prompt?: string; generatorId?: string; modelVariant?: string; resolution?: string; imageAction?: string; scale?: number; sourceImageVersionId?: string; outputCount?: number; backgroundFill?: BackgroundFillInput } };
 export function useImageRunRecovery(projectId: string | null, enabled: boolean, setElements: Dispatch<SetStateAction<CanvasElement[]>>, beginOperation?: () => void, owner?: string) {
   const key = `${owner || ''}:${projectId || ''}`;
   const [state, setState] = useState({key:'',message:'',busyNodeIds:[] as string[],runStates:{} as Record<string,string>,ready:false});
@@ -43,9 +55,14 @@ export function useImageRunRecovery(projectId: string | null, enabled: boolean, 
         for (const run of runs) {
           if (!isCurrent()) return;
           if (run.status !== 'succeeded' || !run.result?.imageData || handled.has(run.request_id) || preparedIds.has(run.request_id)) continue;
-          const content = run.result.imageData;
+          let content = run.result.imageData;
+          const fill = run.meta.backgroundFill;
+          const decomposition = run.meta.imageAction === 'layer-decomposition';
+          let layerProject: ImageLayerProject | undefined;
           let dimensions: Awaited<ReturnType<typeof getImageDimensions>>;
           try {
+            if (decomposition) layerProject = recoverDecomposedLayerProject(run.result.layerProject, run.request_id, run.meta.outputCount, content, owner);
+            if (fill) content = await applyImageBackgroundFill(fill.source, fill.mask, content);
             dimensions = await getImageDimensions(content);
           } catch {
             // A transient asset failure must not discard other completed results.
@@ -56,23 +73,36 @@ export function useImageRunRecovery(projectId: string | null, enabled: boolean, 
           const size = getSmartDisplaySize(dimensions);
           if (!isCurrent()) return;
           updates.push(current => {
-            if (current.some(e => containsImageResult(e,run.request_id))) return current;
             const source = current.find(e => e.id === run.meta.generatorId);
+            const next = current.map(e => e.id === source?.id && !busyNodeIds.includes(e.id)
+              ? { ...e, isGenerating: false, ...(e.inpaintRequestId === run.request_id ? { inpaintRequestId: undefined } : {}), ...(e.imageToolRequestId === run.request_id ? { imageToolRequestId: undefined } : {}) } : e);
+            if (current.some(e => containsImageResult(e,run.request_id))) return next;
+            const cutout = isRecoverableImageToolAction(run.meta.imageAction);
+            const maskedAction = fill?.action ? maskedImageActions[fill.action] : undefined;
             const outputIndex = current.filter(e => e.type === 'connector' && e.connectorFrom === source?.id && e.connectorKind === 'result').length;
             const image: CanvasElement = { id: run.request_id, type: 'image', content, x: source ? source.x + (source.width || 320) + 96 + Math.floor(outputIndex / 3) * (size.width + 40) : 100,
               y: (source?.y ?? 100) + (outputIndex % 3) * (size.height + 32), width: size.width, height: size.height, originalWidth: dimensions.width, originalHeight: dimensions.height,
-              prompt: run.meta.prompt, generationMetadata: { recoveryRequestId: run.request_id, recoveredAfterReopen: true, modelVariant: isImageModelId(run.meta.modelVariant) ? run.meta.modelVariant : undefined, requestedRecoveryResolution: run.meta.resolution, generatorElementId: source?.id } };
-            const next = current.map(e => e.id === source?.id && !busyNodeIds.includes(e.id) ? { ...e, isGenerating: false } : e);
+              prompt: run.meta.prompt, ...(layerProject ? { imageLayerProject: layerProject } : {}), generationMetadata: { recoveryRequestId: run.request_id, recoveredAfterReopen: true, modelVariant: isImageModelId(run.meta.modelVariant) ? run.meta.modelVariant : undefined, requestedRecoveryResolution: run.meta.resolution, generatorElementId: source?.id,
+                ...(decomposition ? { imageActionKind: 'layer-decomposition', imageActionLabel: '图层分解', branchedFromCanvasAction: true, sourceElementId: run.meta.generatorId, sourceImageVersionId: run.meta.sourceImageVersionId } : {}),
+                ...(cutout ? { imageActionKind: run.meta.imageAction, imageActionLabel: run.meta.imageAction === IMAGE_UPSCALE_ACTION ? `${run.meta.scale}× 高清放大` : run.meta.imageAction === IMAGE_REMOVE_BACKGROUND_ACTION ? '去除背景' : '智能抠图', branchedFromCanvasAction: true, sourceElementId: run.meta.generatorId, sourceImageVersionId: run.meta.sourceImageVersionId } : {}),
+                ...(fill ? { imageActionKind: maskedAction?.kind ?? 'background-fill', imageActionLabel: maskedAction?.label ?? '背景补全', branchedFromCanvasAction: true, sourceElementId: fill.sourceNodeId, sourceImageVersionId: fill.sourceVersionId } : {}) } };
             if (source) next.push({ id: `recovery-link-${run.request_id}`, type: 'connector', x: 0, y: 0, connectorFrom: source.id, connectorTo: image.id,
-              connectorKind: 'result', connectorDataKind: 'image', connectorSourcePort: 'image-out', connectorTargetPort: 'image-in' });
+              connectorKind: 'result', connectorDataKind: 'image', connectorSourcePort: 'image-out', connectorTargetPort: 'image-in',
+              connectorFromVersionId: cutout || decomposition ? run.meta.sourceImageVersionId : undefined });
             return [...next, image];
           });
           preparedIds.add(run.request_id);
         }
         if (!isCurrent()) return;
         const terminalSources = new Set(runs.filter(r => r.status === 'failed' && !busyNodeIds.includes(r.meta.generatorId || '')).map(r => r.meta.generatorId).filter(Boolean));
-        if (terminalSources.size) updates.push(current => current.some(e => terminalSources.has(e.id) && e.isGenerating)
-          ? current.map(e => terminalSources.has(e.id) ? { ...e, isGenerating: false } : e) : current);
+        const failedRequests = new Set(runs.filter(run => run.status === 'failed').map(run => run.request_id));
+        if (terminalSources.size) updates.push(current => current.map(element => {
+          if (!terminalSources.has(element.id)) return element;
+          const clearRequest = element.inpaintRequestId && failedRequests.has(element.inpaintRequestId);
+          const clearToolRequest = element.imageToolRequestId && failedRequests.has(element.imageToolRequestId);
+          if (!element.isGenerating && !clearRequest && !clearToolRequest) return element;
+          return { ...element, isGenerating: false, ...(clearRequest ? { inpaintRequestId: undefined } : {}), ...(clearToolRequest ? { imageToolRequestId: undefined } : {}) };
+        }));
         if (updates.length) {
           beginOperation?.();
           setElements(current => isCurrent() ? updates.reduce((next, apply) => apply(next), current) : current);

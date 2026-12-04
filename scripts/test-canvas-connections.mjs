@@ -23,7 +23,9 @@ const definitionsTranspiled = ts.transpileModule(definitionsSource, {
   fileName: definitionsSourcePath,
 });
 await writeFile(definitionsOutputPath, definitionsTranspiled.outputText, 'utf8');
-await writeFile(outputPath, transpiled.outputText.replace(/from ['"]@\/lib\/node-definitions['"]/, "from './node-definitions.mjs'"), 'utf8');
+const versionsOutputPath=path.join(tempDir,'image-versions.mjs');
+await writeFile(versionsOutputPath,ts.transpileModule(await readFile(path.join(root,'src/lib/image-versions.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText,'utf8');
+await writeFile(outputPath, transpiled.outputText.replace(/from ['"]@\/lib\/node-definitions['"]/, "from './node-definitions.mjs'").replace(/from ['"]@\/lib\/image-versions['"]/, "from './image-versions.mjs'"), 'utf8');
 
 try {
   const {
@@ -31,6 +33,7 @@ try {
     buildConnectedNodeContentsIndex,
     canConnectPorts,
     getNodePorts,
+    getNodePortLayout,
     getPreferredCompatibleInputPort,
     normalizeCanvasConnections,
     resolveConnectedInputs,
@@ -47,6 +50,15 @@ try {
   } = await import(`${pathToFileURL(definitionsOutputPath).href}?v=${Date.now()}`);
 
   const definitions = listNodeDefinitions();
+  for (const definition of definitions) {
+    const node = {id:'layout',type:definition.type,x:0,y:0};
+    const ports = getNodePorts(node), layout = getNodePortLayout(node);
+    for (const {port,top} of layout) {
+      const side = ports.filter(candidate=>candidate.direction===port.direction);
+      assert.equal(top,(side.findIndex(candidate=>candidate.id===port.id)+1)/(side.length+1)*100);
+    }
+    if (ports.length) assert.equal(getNodePortLayout({...node,x:900}),layout,'moving a node reuses its port layout');
+  }
   assert.deepEqual(definitions.map((definition) => definition.type).sort(), [
     'ai-agent', 'ai-text', 'audio', 'connector', 'global-view', 'image', 'image-compare', 'image-generator', 'inpaint', 'motion-transfer', 'music-generator',
     'path', 'script-writer', 'shape', 'speech-generator', 'table-editor', 'text', 'video', 'video-breakdown', 'video-frames', 'video-generator',
@@ -189,7 +201,16 @@ try {
   assert.equal(wouldCreateConnectionCycle(normalized, 'generator', 'prompt'), true);
   assert.equal(wouldCreateConnectionCycle(normalized, 'prompt', 'reference'), false);
 
-  console.log('Canvas connection tests passed.');
+  const {collectImageVersions,selectImageVersion}=await import(pathToFileURL(versionsOutputPath).href);
+  const versionNodes=[{id:'original-v',type:'image',content:'/original',x:0,y:0},
+    {id:'edited-v',type:'image',content:'/edited',sourceImageId:'original-v',x:0,y:0},
+    {id:'consumer-v',type:'image-generator',x:0,y:0},
+    {id:'edge-v',type:'connector',x:0,y:0,connectorFrom:'edited-v',connectorTo:'consumer-v',connectorSourcePort:'image-out',connectorTargetPort:'reference-in'}];
+  const grouped=collectImageVersions(versionNodes,'original-v');
+  const switched=grouped.map(item=>item.id==='original-v'?selectImageVersion(item,'original-v'):item);
+  assert.deepEqual(resolveConnectedInputs('consumer-v',switched).references,['/edited']);
+  assert.deepEqual(buildConnectedNodeContentsIndex(switched).get('consumer-v').get('reference-in'),['/edited']);
+  console.log('Canvas connection tests passed, including version-pinned downstream references.');
 } finally {
   await rm(tempDir, { recursive: true, force: true });
 }

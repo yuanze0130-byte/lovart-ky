@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { submitUpscaleTask, UpscaleUpstreamResponseError } from '@/lib/upscale';
+import { submitUpscaleTask, UpscaleUpstreamResponseError, isRunningHubUpscaleConfigured } from '@/lib/upscale';
 import { isNotAuthenticatedError, requireUser } from '@/lib/require-user';
 import { getUpscaleCreditCost } from '@/lib/credits';
 import { randomUUID } from 'node:crypto';
@@ -50,6 +50,9 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Scale must be a positive number' }, { status: 400 });
     }
 
+    if (!isRunningHubUpscaleConfigured()) {
+      return NextResponse.json({ error: '高清放大渠道暂不可用，本次未扣费', code: 'UPSCALE_UNAVAILABLE', billingState: 'not_charged', outcome: 'failed' }, { status: 503 });
+    }
     const creditCost = getUpscaleCreditCost(upscaleScale);
     const requestId = randomUUID();
     asyncJobRef.current = await createAsyncGenerationJob({

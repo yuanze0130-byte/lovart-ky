@@ -39,6 +39,15 @@ create table if not exists public.video_generation_jobs (
   updated_at timestamptz not null default now()
 );
 
+-- Additive recovery binding, also applied through migration video_project_recovery_binding.
+alter table public.video_generation_jobs
+  add column if not exists project_id uuid,
+  add column if not exists generator_id text,
+  add column if not exists acknowledged boolean not null default false,
+  add column if not exists recovery_meta jsonb not null default '{}'::jsonb;
+create index if not exists video_generation_jobs_project_recovery_idx
+  on public.video_generation_jobs (user_id, project_id, request_id) where project_id is not null;
+
 create index if not exists video_generation_jobs_user_created_idx
   on public.video_generation_jobs (user_id, created_at desc);
 create index if not exists video_generation_jobs_task_user_idx

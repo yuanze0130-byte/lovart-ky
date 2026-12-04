@@ -706,6 +706,18 @@ export interface Database {
     Views: Record<string, never>;
     Functions: {
       register_canvas_image_run: { Args: { p_request_id:string; p_user_id:string; p_project_id:string; p_meta:Json }; Returns:string };
+      settle_canvas_layer_run: {
+        Args: { p_user_id: string; p_project_id: string; p_request_id: string; p_output_count: number; p_result: Json };
+        Returns: { charged_credits: number; refunded_credits: number; idempotent: boolean }[];
+      };
+      fail_canvas_layer_run: {
+        Args: { p_user_id: string; p_project_id: string; p_request_id: string; p_expected_updated_at: string; p_reason: string };
+        Returns: { refunded_credits: number; idempotent: boolean }[];
+      };
+      reserve_canvas_layer_run: {
+        Args: { p_user_id: string; p_project_id: string; p_request_id: string };
+        Returns: { reserved_credits: number; current_credits: number; idempotent: boolean }[];
+      };
       acquire_canvas_ai_execution: { Args: { p_request_id: string; p_user_id: string; p_scope: string; p_lease_token: string; p_user_limit: number; p_global_limit: number }; Returns: string };
       release_canvas_ai_execution: { Args: { p_request_id: string; p_user_id: string; p_lease_token: string }; Returns: undefined };
       load_canvas_document: { Args: { p_project_id: string; p_user_id: string }; Returns: Json };

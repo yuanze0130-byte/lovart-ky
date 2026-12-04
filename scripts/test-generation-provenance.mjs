@@ -1,0 +1,20 @@
+import fs from 'node:fs';
+import vm from 'node:vm';
+import assert from 'node:assert/strict';
+import ts from 'typescript';
+import { indexedDB } from '../../.analysis/canvas-regression/node_modules/fake-indexeddb/build/esm/index.js';
+function load(file){const exports={};vm.runInNewContext(ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,{exports,indexedDB,encodeURIComponent,window:{dispatchEvent:()=>{}},CustomEvent:class{}});return exports;}
+const api=load('src/lib/generation-provenance.ts'),history=load('src/lib/generation-history.ts');
+const project='00000000-0000-4000-8000-000000000001';
+const item={id:'result',kind:'image',content:'/image',createdAt:new Date().toISOString(),origin:{ownerId:'a',projectId:project,projectTitle:'产品项目'},metadata:{generatorElementId:'source&node'}};
+await history.addGenerationHistoryItem(item);
+const [saved]=await history.listGenerationHistoryItems();
+assert.equal(saved.origin.nodeId,'result');assert.equal(saved.origin.sourceNodeId,'source&node');
+const same=api.generationProvenance(saved,project,'a');assert(same.sameProject);assert(same.allowed);assert.equal(same.projectLabel,'产品项目');
+assert.equal(same.href,`/canvas?id=${project}&focusNode=source%26node`);
+const otherProject=api.generationProvenance(saved,'elsewhere','a');assert(!otherProject.sameProject);assert(otherProject.href);
+const foreign=api.generationProvenance(saved,project,'b');assert(!foreign.allowed);assert.equal(foreign.href,undefined);
+assert.equal(api.generationProvenance({...saved,origin:{projectId:'javascript:evil'}},project,'a').href,undefined);
+const legacy=api.generationProvenance({...saved,origin:undefined,metadata:undefined},project,'a');assert.equal(legacy.href,undefined);assert.equal(legacy.projectId,undefined);
+assert.equal(item.origin.nodeId,undefined);
+console.log('PASS source persistence, escaped cross-project navigation, owner isolation, invalid project rejection and unknown legacy provenance. Fake IndexedDB; no network.');

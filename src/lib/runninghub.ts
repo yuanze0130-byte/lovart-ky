@@ -2,6 +2,13 @@ const RUNNINGHUB_API_HOST = process.env.RUNNINGHUB_API_HOST || 'https://www.runn
 
 export type RunningHubTaskStatus = 'QUEUED' | 'RUNNING' | 'FAILED' | 'SUCCESS';
 
+export class RunningHubSubmissionError extends Error {
+  constructor(message: string, readonly code: number, readonly taskId?: string) {
+    super(message);
+    this.name = 'RunningHubSubmissionError';
+  }
+}
+
 export interface RunningHubNodeInfo {
   nodeId: string;
   fieldName: string;
@@ -190,7 +197,11 @@ export async function submitRunningHubTask(
 
   const json = await handleJsonResponse<RunningHubApiEnvelope<RunningHubSubmitApiData>>(response);
   if (json.code !== 0) {
-    throw new Error(json.msg || json.message || 'RunningHub submission failed');
+    throw new RunningHubSubmissionError(
+      json.msg || json.message || 'RunningHub submission failed',
+      json.code ?? -1,
+      json.data?.taskId ? String(json.data.taskId) : undefined,
+    );
   }
 
   return {

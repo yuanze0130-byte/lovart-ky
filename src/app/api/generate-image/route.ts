@@ -114,6 +114,7 @@ interface GeminiChatCompletion {
 }
 
 interface GenerateImagePayload {
+  backgroundFill?: import('@/lib/image-background-fill').BackgroundFillInput;
   submission?: ImageSubmission;
   expectedPrice?: ExpectedGenerationPrice;
   requestId?: string;
@@ -1298,11 +1299,11 @@ export async function POST(request: NextRequest) {
     } = body;
 
     if (!prompt || typeof prompt !== 'string' || prompt.length > 10_000) {
-      return NextResponse.json({ error: '提示词不能为空且不能超过 10000 个字符' }, { status: 400 });
+      return NextResponse.json({ error: '提示词不能为空且不能超过 10000 个字符', billingState: 'not_charged', outcome: 'failed' }, { status: 400 });
     }
 
     if (!isImageModelId(modelVariant) || !['1K', '2K', '3K', '4K'].includes(resolution)) {
-      return NextResponse.json({ error: '图片模型或分辨率无效' }, { status: 400 });
+      return NextResponse.json({ error: '图片模型或分辨率无效', billingState: 'not_charged', outcome: 'failed' }, { status: 400 });
     }
 
     const requestId = typeof body.requestId === 'string'
@@ -1318,7 +1319,7 @@ export async function POST(request: NextRequest) {
     const contract = imageGenerationContract(modelVariant, resolution, normalizedReferences.length);
     const priceQuote = contract.quote;
     if (!matchesGenerationPrice(body.expectedPrice, contract.expectedPrice)) {
-      return NextResponse.json({ error: '积分报价已更新，请重新核对后生成。本次未提交上游或扣费。', code: 'IMAGE_PRICE_CHANGED' }, { status: 409 });
+      return NextResponse.json({ error: '积分报价已更新，请重新核对后生成。本次未提交上游或扣费。', code: 'IMAGE_PRICE_CHANGED', billingState: 'not_charged', outcome: 'failed' }, { status: 409 });
     }
     const provider = getProvider();
     const modelDefinition = getImageModelDefinition(modelVariant);
@@ -1327,12 +1328,25 @@ export async function POST(request: NextRequest) {
       throw new Error(`图片分组 ${priceQuote.group} 的中转站密钥未配置`);
     }
     const recoveryInput = body as GenerateImagePayload & { projectId?: string; generatorId?: string; taskSource?: string; agentRunId?: string; agentStep?: number; agentAttempt?: number };
+    const fill = body.backgroundFill;
+    if (fill !== undefined) {
+      const ownedImagePath = new RegExp('^/media/canvas/' + user.id + '/[0-9a-f]{64}\\.(png|jpg|webp|gif|avif)$', 'i');
+      if (!fill || !recoveryInput.projectId || !recoveryInput.generatorId || !body.expectedPrice
+        || typeof fill.source !== 'string' || typeof fill.mask !== 'string'
+        || !ownedImagePath.test(fill.source) || !ownedImagePath.test(fill.mask)
+        || typeof fill.sourceNodeId !== 'string' || !fill.sourceNodeId || fill.sourceNodeId.length > 180
+        || (fill.action !== undefined && !['expand', 'move', 'text', 'erase', 'inpaint'].includes(fill.action))
+        || typeof fill.sourceVersionId !== 'string' || !fill.sourceVersionId || fill.sourceVersionId.length > 180) {
+        return NextResponse.json({ error: '蒙版编辑任务缺少已保存的原图、蒙版或报价', billingState: 'not_charged', outcome: 'failed' }, { status: 400 });
+      }
+    }
     if (recoveryInput.projectId) {
       const db = createServiceRoleSupabaseClient();
       const { data: project, error: projectError } = await db.from('projects').select('id').eq('id', recoveryInput.projectId).eq('user_id', user.id).single();
-      if (projectError || !project) return NextResponse.json({ error: '请先保存项目再生成图片' }, { status: 400 });
+      if (projectError || !project) return NextResponse.json({ error: '请先保存项目再生成图片', billingState: 'not_charged', outcome: 'failed' }, { status: 400 });
       recoveryMeta = { prompt, modelVariant, resolution, aspectRatio, generatorId: recoveryInput.generatorId || null,
         source: ['agent','chat','table'].includes(String(recoveryInput.taskSource)) ? String(recoveryInput.taskSource) : 'canvas-image', agentRunId: typeof recoveryInput.agentRunId === 'string' && /^[0-9a-f-]{36}$/i.test(recoveryInput.agentRunId) ? recoveryInput.agentRunId : undefined, agentAttempt: Number.isInteger(recoveryInput.agentAttempt) ? recoveryInput.agentAttempt : undefined, agentStep: Number.isInteger(recoveryInput.agentStep) ? recoveryInput.agentStep : undefined, quotedCredits: priceQuote.credits, priceVersion: priceQuote.priceVersion, priceGroup: priceQuote.group, contract: contract.expectedPrice.contract, billingState };
+      if (fill) recoveryMeta.backgroundFill = { source: fill.source, mask: fill.mask, sourceNodeId: fill.sourceNodeId, sourceVersionId: fill.sourceVersionId, ...(fill.action ? { action: fill.action } : {}) };
       if (body.submission) recoveryMeta = { ...recoveryMeta, submissionId:body.submission.id,
         submissionIndex:body.submission.index,submissionCount:body.submission.count,
         submissionDigest:createHash('sha256').update(JSON.stringify([prompt,modelVariant,resolution,aspectRatio,editMode,officialOptions,relight])).digest('hex') };

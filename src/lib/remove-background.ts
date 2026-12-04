@@ -1,5 +1,6 @@
 import {
   sourceToFile,
+  queryRunningHubTask,
   submitRunningHubTask,
   uploadFileToRunningHub,
   waitForRunningHubTask,
@@ -9,60 +10,60 @@ export interface RemoveBackgroundResult {
   imageData: string;
 }
 
-async function fetchAsDataUrl(url: string) {
-  const response = await fetch(url);
-  if (!response.ok) {
-    throw new Error(`Failed to fetch source image: ${response.status}`);
-  }
-
-  const contentType = response.headers.get('content-type') || 'image/png';
-  const arrayBuffer = await response.arrayBuffer();
-  const base64 = Buffer.from(arrayBuffer).toString('base64');
-  return `data:${contentType};base64,${base64}`;
+function getRemoveBackgroundConfig() {
+  const apiKey = process.env.RUNNINGHUB_API_KEY?.trim();
+  const webappId = process.env.RUNNINGHUB_REMOVE_BG_WEBAPP_ID?.trim();
+  const inputNodeId = process.env.RUNNINGHUB_REMOVE_BG_INPUT_NODE_ID?.trim();
+  const inputFieldName = process.env.RUNNINGHUB_REMOVE_BG_INPUT_FIELD_NAME || 'image';
+  const instanceType = process.env.RUNNINGHUB_REMOVE_BG_INSTANCE_TYPE === 'plus' ? 'plus' : 'default';
+  return apiKey && webappId && inputNodeId ? { apiKey, webappId, inputNodeId, inputFieldName, instanceType } as const : null;
 }
 
-async function removeBackgroundWithRunningHub(source: string): Promise<RemoveBackgroundResult> {
-  const apiKey = process.env.RUNNINGHUB_API_KEY;
-  const webappId = process.env.RUNNINGHUB_REMOVE_BG_WEBAPP_ID;
-  const inputNodeId = process.env.RUNNINGHUB_REMOVE_BG_INPUT_NODE_ID;
-  const inputFieldName = process.env.RUNNINGHUB_REMOVE_BG_INPUT_FIELD_NAME || 'image';
-  const instanceType = (process.env.RUNNINGHUB_REMOVE_BG_INSTANCE_TYPE as 'default' | 'plus' | undefined) || 'default';
+export function isRunningHubRemoveBackgroundConfigured() {
+  return process.env.REMOVE_BG_PROVIDER === 'runninghub' && Boolean(getRemoveBackgroundConfig());
+}
 
-  if (!apiKey) {
-    throw new Error('RUNNINGHUB_API_KEY is not configured');
-  }
-  if (!webappId) {
-    throw new Error('RUNNINGHUB_REMOVE_BG_WEBAPP_ID is not configured');
-  }
-  if (!inputNodeId) {
-    throw new Error('RUNNINGHUB_REMOVE_BG_INPUT_NODE_ID is not configured');
-  }
-
-  const file = await sourceToFile(source, 'remove-bg-input.png');
-  const uploaded = await uploadFileToRunningHub(apiKey, file);
+export async function submitRemoveBackgroundTask(file: File, signal?: AbortSignal, beforeSubmit?: () => Promise<void>) {
+  const config = getRemoveBackgroundConfig();
+  if (!config) throw new Error('抠图渠道配置不完整');
+  const uploaded = await uploadFileToRunningHub(config.apiKey, file, signal);
 
   if (!uploaded.fileName) {
     throw new Error('RunningHub upload did not return fileName');
   }
 
-  const submitResult = await submitRunningHubTask(
-    apiKey,
-    webappId,
+  await beforeSubmit?.();
+  return submitRunningHubTask(
+    config.apiKey,
+    config.webappId,
     [
       {
-        nodeId: inputNodeId,
-        fieldName: inputFieldName,
+        nodeId: config.inputNodeId,
+        fieldName: config.inputFieldName,
         fieldValue: uploaded.fileName,
       },
     ],
-    instanceType
+    config.instanceType,
+    signal,
   );
+}
+
+export function queryRemoveBackgroundTask(taskId: string, signal?: AbortSignal) {
+  const apiKey = process.env.RUNNINGHUB_API_KEY?.trim();
+  if (!apiKey) throw new Error('抠图查询渠道不可用');
+  return queryRunningHubTask(apiKey, taskId, signal);
+}
+
+async function removeBackgroundWithRunningHub(source: string): Promise<RemoveBackgroundResult> {
+  const config = getRemoveBackgroundConfig();
+  if (!config) throw new Error('抠图渠道配置不完整');
+  const submitResult = await submitRemoveBackgroundTask(await sourceToFile(source, 'remove-bg-input.png'));
 
   if (!submitResult.taskId) {
     throw new Error('RunningHub did not return taskId');
   }
 
-  const result = await waitForRunningHubTask(apiKey, submitResult.taskId);
+  const result = await waitForRunningHubTask(config.apiKey, submitResult.taskId);
   const output = result.results[0];
 
   if (!output?.fileUrl) {
@@ -75,16 +76,9 @@ async function removeBackgroundWithRunningHub(source: string): Promise<RemoveBac
 }
 
 export async function removeBackground(source: string): Promise<RemoveBackgroundResult> {
-  const provider = process.env.REMOVE_BG_PROVIDER || 'stub';
-
-  if (provider === 'stub') {
-    const imageData = source.startsWith('data:') ? source : await fetchAsDataUrl(source);
-    return { imageData };
-  }
-
-  if (provider === 'runninghub') {
+  if (isRunningHubRemoveBackgroundConfigured()) {
     return removeBackgroundWithRunningHub(source);
   }
 
-  throw new Error(`REMOVE_BG_PROVIDER \"${provider}\" is not implemented yet`);
+  throw new Error('去背景渠道未配置或暂不可用');
 }

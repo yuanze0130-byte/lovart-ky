@@ -53,3 +53,8 @@ next-env.d.ts
 /.analysis-tools/
 /.tmp-analysis/
 redeem-codes.csv
+
+# local caches and nested env copies
+.local-data/
+.next-reliability-*
+.tmp-tests/

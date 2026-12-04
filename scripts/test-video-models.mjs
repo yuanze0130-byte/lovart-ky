@@ -19,8 +19,10 @@ await writeFile(outputPath, transpiled.outputText, 'utf8');
 
 try {
   const registry = await import(`${pathToFileURL(outputPath).href}?v=${Date.now()}`);
-  assert.equal(registry.VIDEO_MODELS.length, 45);
-  assert.equal(new Set(registry.VIDEO_MODELS.map((entry) => entry.id)).size, 45);
+  assert.equal(registry.VIDEO_MODELS.length, 46);
+  assert.equal(new Set(registry.VIDEO_MODELS.map((entry) => entry.id)).size, 46);
+  assert.equal(registry.getVideoModelDefinition('vidu-q4').apiModel, 'viduq4-preview');
+  assert.equal(registry.normalizeVideoGenerationConfig({ modelId: 'vidu-q4', duration: 16, resolution: '4K' }).duration, 16);
   assert.equal(registry.getVideoModelDefinition('vidu-q2').apiModel, 'viduq2');
   assert.equal(registry.getVideoModelDefinition('kling-video-v2-6').supportsGenerateAudio, true);
   assert.equal(registry.getVideoModelDefinition('wan2.6-i2v').supportsMultiShot, true);
