@@ -1,14 +1,56 @@
 /* eslint-disable @next/next/no-img-element -- Toolbar previews render transient data URLs from canvas operations. */
-import { resolveImageReference } from '@/lib/image-versions';
-import React, { useMemo, useRef, useState } from 'react';
-import { Download, Trash2, Wand2, Copy, ArrowRight, X, Sparkles, Loader2, Lightbulb, RotateCcw } from 'lucide-react';
+import { displayedImageVersionId, isImportedImage, resolveImageReference } from '@/lib/image-versions';
+import { IMAGE_CUTOUT_ACTION } from '@/lib/image-cutout';
+import { createImageSelectionMask, type ImageSelectionPoint, type ImageSelectionShape } from '@/lib/image-selection-mask';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Download, Trash2, Wand2, Copy, ArrowRight, X, Sparkles, Loader2, Lightbulb, RotateCcw, Box, Maximize, MoreHorizontal, Tag, Scissors, Replace } from 'lucide-react';
 import { CREDIT_COSTS, getUpscaleCreditCost } from '@/lib/credits';
 import { CanvasElement } from './CanvasArea';
 import { getPromptLibraryItem } from '@/lib/prompt-library';
+import { CANVAS_PIN_COLORS } from './CanvasPinBar';
+import dynamic from 'next/dynamic';
+import type { ImageLayerProject } from './ImageLayerEditor';
+import type { DecomposeImageLayersOptions } from '@/lib/image-layer-task';
+import { ImageGridEditor } from './ImageGridEditor';
+import type { ImageGridOptions } from '@/lib/image-grid';
+import { ImageMoodEditor } from './ImageMoodEditor';
+import { PortraitTextureEditor } from './PortraitTextureEditor';
+import { PortraitRetouchEditor } from './PortraitRetouchEditor';
+
+import { ImageDepthEditor } from './ImageDepthEditor';
+import { ImageTextEditor, type ImageTextEdit } from './ImageTextEditor';
+import { ImageMoveEditor, type ImageMove } from './ImageMoveEditor';
+import { ImageExpansionEditor, type ImageExpansion } from './ImageExpansionEditor';
+import { ImageAnnotationEditor } from './ImageAnnotationEditor';
+import { ImageMarkerEditor } from './ImageMarkerEditor';
+import { ImageColorGrade, type ColorGradeMode } from './ImageColorGrade';
+
+const loadingEditor = () => <p role="status" className="p-4 text-sm">正在加载编辑工具…</p>;
+const ImageLayerEditor = dynamic(() => import('./ImageLayerEditor'), { loading: loadingEditor });
+const PanoramaCaptureEditor = dynamic(() => import('./PanoramaCaptureEditor').then(module => module.PanoramaCaptureEditor), { loading: loadingEditor });
+
+const IMAGE_TOOL_ORDER_KEY = 'doodleverse:image-tool-order:v1';
+const DOWNLOAD_EXTENSIONS: Record<string, string> = {
+    'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/avif': 'avif',
+    'image/gif': 'gif', 'image/bmp': 'bmp', 'image/svg+xml': 'svg',
+    'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov',
+};
+
+function readImageToolOrder(): string[] {
+    try {
+        const order: unknown = JSON.parse(window.localStorage.getItem(IMAGE_TOOL_ORDER_KEY) || '[]');
+        return Array.isArray(order) ? [...new Set(order.filter((id): id is string => typeof id === 'string'))] : [];
+    } catch {
+        return [];
+    }
+}
 
 interface ContextToolbarProps {
+    projectId?: string | null;
+    imageRuns?: { ready: boolean; busyNodeIds: string[]; runStates: Record<string, string> };
     element: CanvasElement;
     canvasElements: CanvasElement[];
+    imagePanel?: { opensAbove: boolean; maxHeight: number; maxWidth?: number };
     onUpdate: (id: string, updates: Partial<CanvasElement>) => void;
     onDelete: (id: string) => void;
     onGenerateFromImage?: (element: CanvasElement) => void;
@@ -18,7 +60,15 @@ interface ContextToolbarProps {
     onGeneratePanorama?: (element: CanvasElement) => void;
     onDuplicate?: (element: CanvasElement) => void;
     onRemoveBackground?: (element: CanvasElement) => Promise<void>;
+    onDecomposeImageLayers?: (element: CanvasElement, options: DecomposeImageLayersOptions) => Promise<string>;
     onUpscale?: (element: CanvasElement, scale?: number) => Promise<void>;
+    onCreateInpaintSelection?: (image: CanvasElement, mask: string, backgroundFill?: boolean, edit?: ImageExpansion | ImageMove | ImageTextEdit | { kind: 'erase' }) => void;
+    onFreeCrop?: (image: CanvasElement, outlines: ImageSelectionPoint[][]) => Promise<void>;
+    onSplitImageGrid?: (image: CanvasElement, rows: number, columns: number, options?: ImageGridOptions) => Promise<void>;
+    onReplaceImage?: (image: CanvasElement, file: File, signal: AbortSignal) => Promise<void>;
+    onCreateImageArtboard?: (image: CanvasElement) => CanvasElement | undefined;
+    onSaveImageLayerProject?: (image: CanvasElement, project: ImageLayerProject) => void;
+    onExportImageLayer?: (element: CanvasElement, png: string, width: number, height: number, name: string, action?: ColorGradeMode | 'annotation' | 'depth' | 'panorama-capture') => void;
     onCrop?: (
         element: CanvasElement,
         options: { x: number; y: number; width: number; height: number }
@@ -93,8 +143,11 @@ function CropIcon({ className = 'w-4 h-4' }: { className?: string }) {
 }
 
 export function ContextToolbar({
+    projectId,
+    imageRuns,
     element,
     canvasElements,
+    imagePanel,
     onUpdate,
     onDelete,
     onGenerateFromImage,
@@ -104,13 +157,112 @@ export function ContextToolbar({
     onGeneratePanorama,
     onDuplicate,
     onRemoveBackground,
+    onDecomposeImageLayers,
     onUpscale,
     onCrop,
+    onReplaceImage,
+    onSaveImageLayerProject,
+    onCreateImageArtboard,
+    onExportImageLayer,
+    onSplitImageGrid,
+    onFreeCrop,
+    onCreateInpaintSelection,
     onStartObjectAnnotation,
 }: ContextToolbarProps) {
     const [showEditPanel, setShowEditPanel] = useState(false);
     const [showUpscalePanel, setShowUpscalePanel] = useState(false);
+    const [splitPanel, setSplitPanel] = useState<'custom' | 'quick' | null>(null);
+    const [splitError, setSplitError] = useState('');
+    const [isSplitting, setIsSplitting] = useState(false);
+    const [imageMenu, setImageMenu] = useState<'tools' | 'tags' | null>(null);
+    const [imageToolOrder, setImageToolOrder] = useState<string[]>([]);
+    const [arrangingImageTools, setArrangingImageTools] = useState(false);
+    const [orderSaveError, setOrderSaveError] = useState(false);
+    const [cutoutMode, setCutoutMode] = useState(false);
+    const [layerEditorImage, setLayerEditorImage] = useState<CanvasElement>();
+    const [grading, setGrading] = useState<{ source: CanvasElement; mode: ColorGradeMode }>();
+    const markerDirty = useRef(false);
+    function closeMarkers() {
+        if (markerDirty.current && !window.confirm('放弃本次未保存的标记？')) return;
+        markerRef.current?.close();
+    }
+    const markerRef = useRef<HTMLDialogElement>(null);
+    const [markerSource, setMarkerSource] = useState<CanvasElement>();
+    const annotationRef = useRef<HTMLDialogElement>(null);
+    const [eraseSource, setEraseSource] = useState<CanvasElement>();
+    const panoramaRef = useRef<HTMLDialogElement>(null);
+    const [panoramaSource, setPanoramaSource] = useState<CanvasElement>();
+    const depthRef = useRef<HTMLDialogElement>(null);
+    const [depthSource, setDepthSource] = useState<CanvasElement>();
+    const moodRef = useRef<HTMLDialogElement>(null);
+    const [moodSource, setMoodSource] = useState<CanvasElement>();
+    const portraitRef = useRef<HTMLDialogElement>(null);
+    const [portrait, setPortrait] = useState<{ source: CanvasElement; tool: 'texture' | 'retouch' }>();
+    const portraitTitle = portrait?.tool === 'texture' ? '人像质感调节' : '人像精修';
+    const PortraitEditor = portrait?.tool === 'texture' ? PortraitTextureEditor : PortraitRetouchEditor;
+    const textEditRef = useRef<HTMLDialogElement>(null);
+    const [textEditSource, setTextEditSource] = useState<CanvasElement>();
+    const moveRef = useRef<HTMLDialogElement>(null);
+    const [moveSource, setMoveSource] = useState<CanvasElement>();
+    const expansionRef = useRef<HTMLDialogElement>(null);
+    const [expansionSource, setExpansionSource] = useState<CanvasElement>();
+    const eraseRef = useRef<HTMLDialogElement>(null);
+    const annotationDirty = useRef(false);
+    function closeAnnotations() {
+        if (annotationDirty.current && !window.confirm('放弃本次未保存的标注？')) return;
+        annotationRef.current?.close();
+    }
+    const [annotationSource, setAnnotationSource] = useState<CanvasElement>();
+    function saveImageNotes(source: CanvasElement, notes: Pick<CanvasElement, 'imageMarkers' | 'imageAnnotations'>) {
+        const current = canvasElements.find((node) => node.id === source.id);
+        if (!current || displayedImageVersionId(current) !== displayedImageVersionId(source) || current.content !== source.content) return false;
+        onUpdate(source.id, notes);
+        return true;
+    }
+    const gradeRef = useRef<HTMLDialogElement>(null);
+    const layerEditorRef = useRef<HTMLDialogElement>(null);
+    const layerEditorDirty = useRef(false);
+    const imagePreviewRef = useRef<HTMLDialogElement>(null);
+    const imageToolbarRef = useRef<HTMLDivElement>(null);
+    useEffect(() => {
+        const protectUnsavedEditor = (event: BeforeUnloadEvent) => {
+            const dirty = (layerEditorRef.current?.open && layerEditorDirty.current)
+                || (markerRef.current?.open && markerDirty.current)
+                || (annotationRef.current?.open && annotationDirty.current);
+            if (!dirty) return;
+            event.preventDefault();
+            event.returnValue = '';
+        };
+        window.addEventListener('beforeunload', protectUnsavedEditor);
+        return () => window.removeEventListener('beforeunload', protectUnsavedEditor);
+    }, []);
+    const replaceInput = useRef<HTMLInputElement>(null);
+    const replaceRequest = useRef<AbortController | null>(null);
+    const [replacingImage, setReplacingImage] = useState(false);
+    const [replaceError, setReplaceError] = useState('');
+    useEffect(() => () => { replaceRequest.current?.abort(); }, []);
+    useEffect(() => {
+        if (!imageMenu) return;
+        const closeOutside = (event: PointerEvent) => {
+            if (event.target instanceof Node && !imageToolbarRef.current?.contains(event.target)) setImageMenu(null);
+        };
+        const closeOnEscape = (event: KeyboardEvent) => {
+            if (event.key === "Escape") setImageMenu(null);
+        };
+        document.addEventListener("pointerdown", closeOutside);
+        document.addEventListener("keydown", closeOnEscape);
+        return () => {
+            document.removeEventListener("pointerdown", closeOutside);
+            document.removeEventListener("keydown", closeOnEscape);
+        };
+    }, [imageMenu]);
     const [showCropPanel, setShowCropPanel] = useState(false);
+    const [cropTarget, setCropTarget] = useState<'image' | 'inpaint' | 'free'>('image');
+    const [selectionShape, setSelectionShape] = useState<ImageSelectionShape>('rectangle');
+    const [selectionPoints, setSelectionPoints] = useState<ImageSelectionPoint[]>([]);
+    const [editingCropOutline, setEditingCropOutline] = useState<number | null>(null);
+    const [freeCropOutlines, setFreeCropOutlines] = useState<ImageSelectionPoint[][]>([]);
+    const drawingPolygon = cropTarget === 'free' || (cropTarget === 'inpaint' && selectionShape === 'polygon');
     const [selectedUpscale, setSelectedUpscale] = useState<2 | 4>(2);
     const [editPrompt, setEditPrompt] = useState('');
     const [isGenerating, setIsGenerating] = useState(false);
@@ -120,6 +272,7 @@ export function ContextToolbar({
     const [hoveredAction, setHoveredAction] = useState<null | 'remove-bg' | 'annotate' | 'upscale'>(null);
     const [cropX, setCropX] = useState(0);
     const [cropY, setCropY] = useState(0);
+    const [cropRatio, setCropRatio] = useState('');
     const [cropWidth, setCropWidth] = useState(Math.round(element.width || 300));
     const [cropHeight, setCropHeight] = useState(Math.round(element.height || 300));
     const [cropInteraction, setCropInteraction] = useState<null | 'move' | 'nw' | 'ne' | 'sw' | 'se'>(null);
@@ -140,6 +293,10 @@ export function ContextToolbar({
         return reference?.type === 'image' ? reference : null;
     }, [canvasElements, element]);
     const hasActionableImage = Boolean(actionableImage?.content);
+    const imageToolStatus = actionableImage?.imageToolRequestId ? imageRuns?.runStates[actionableImage.imageToolRequestId] : undefined;
+    const imageToolPending = Boolean(actionableImage?.imageToolRequestId && imageToolStatus !== 'failed' && imageToolStatus !== 'succeeded');
+    const imageToolBusy = imageToolPending || Boolean(actionableImage && imageRuns?.busyNodeIds.includes(actionableImage.id));
+    const removingBackgroundBusy = isRemovingBg || imageToolBusy;
 
     const safeWidth = useMemo(
         () => Math.max(1, Math.round(actionableImage?.originalWidth || element.originalWidth || element.width || 300)),
@@ -159,29 +316,43 @@ export function ContextToolbar({
 
     if (!element) return null;
 
+    const handleCopyContent = async () => {
+        try {
+            const rawClipboardValue = element.finalPrompt || element.prompt || element.initialPrompt || actionableImage?.prompt || actionableImage?.content || element.content || '';
+            const clipboardText = typeof rawClipboardValue === 'string' ? rawClipboardValue : JSON.stringify(rawClipboardValue);
+            if (!clipboardText) return;
+            await navigator.clipboard.writeText(clipboardText);
+        } catch {
+            // ignore clipboard failures
+        }
+    };
+
     const handleDownload = () => {
         const targetElement = actionableImage ?? element;
         const src = targetElement.content;
         if (!src) return;
-
-        if (src.startsWith('data:')) {
+        const download = (href: string, contentType?: string) => {
+            const extension = DOWNLOAD_EXTENSIONS[contentType?.toLowerCase() || ''];
             const link = document.createElement('a');
-            link.href = src;
-            link.download = `lovart-${targetElement.id.slice(0, 8)}.png`;
+            link.href = href;
+            link.download = `lovart-${targetElement.id.slice(0, 8)}${extension ? '.' + extension : ''}`;
             link.click();
+        };
+        if (src.startsWith('data:')) {
+            download(src, /^data:([^;,]+)/.exec(src)?.[1]);
         } else {
             fetch(src)
-                .then((res) => res.blob())
+                .then((res) => {
+                    if (!res.ok) throw new Error('素材读取失败');
+                    return res.blob();
+                })
                 .then((blob) => {
                     const blobUrl = URL.createObjectURL(blob);
-                    const link = document.createElement('a');
-                    link.href = blobUrl;
-                    link.download = `lovart-${targetElement.id.slice(0, 8)}.png`;
-                    link.click();
-                    URL.revokeObjectURL(blobUrl);
+                    download(blobUrl, blob.type);
+                    setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
                 })
                 .catch(() => {
-                    window.open(src, '_blank');
+                    window.open(src, '_blank', 'noopener,noreferrer');
                 });
         }
     };
@@ -230,8 +401,43 @@ export function ContextToolbar({
     };
 
     const handleCropConfirm = async () => {
-        if (!onCrop || !actionableImage?.content) return;
+        if (!actionableImage?.content) return;
+        if (cropTarget === 'inpaint') {
+            if (!onCreateInpaintSelection || (drawingPolygon && selectionPoints.length < 3)) return;
+            try {
+                const mask = createImageSelectionMask(safeWidth, safeHeight, {
+                    shape: selectionShape,
+                    bounds: { x: cropX, y: cropY, width: cropWidth, height: cropHeight },
+                    points: selectionPoints,
+                });
+                onCreateInpaintSelection(actionableImage, mask);
+                setShowCropPanel(false);
+            } catch (error) {
+                alert(error instanceof Error ? error.message : '无法创建选区');
+            }
+            return;
+        }
 
+        if (cropTarget === 'free') {
+            if (!onFreeCrop || isCropping || (selectionPoints.length > 0 && selectionPoints.length < 3)) return;
+            if (editingCropOutline !== null && selectionPoints.length < 3) return;
+            const outlines = editingCropOutline !== null
+                ? freeCropOutlines.map((outline, index) => index === editingCropOutline ? selectionPoints : outline)
+                : selectionPoints.length ? [...freeCropOutlines, selectionPoints] : freeCropOutlines;
+            if (!outlines.length) return;
+            setIsCropping(true);
+            try {
+                await onFreeCrop(actionableImage, outlines);
+                setShowCropPanel(false);
+            } catch (error) {
+                alert(error instanceof Error ? error.message : '自由裁切失败');
+            } finally {
+                setIsCropping(false);
+            }
+            return;
+        }
+
+        if (!onCrop) return;
         try {
             setIsCropping(true);
             await onCrop(actionableImage, {
@@ -284,6 +490,26 @@ export function ContextToolbar({
         setCropInteraction(mode);
     };
 
+    function resizeLockedCrop(desiredWidth: number, desiredHeight: number, maxWidth: number, maxHeight: number) {
+        const [unitWidth, unitHeight] = cropRatio.split(':').map(Number);
+        const maxUnits = Math.floor(Math.min(maxWidth / unitWidth, maxHeight / unitHeight));
+        if (!Number.isFinite(maxUnits) || maxUnits < 1) return;
+        const scale = Math.max(1, Math.min(maxUnits, Math.round((desiredWidth * unitWidth + desiredHeight * unitHeight) / (unitWidth ** 2 + unitHeight ** 2))));
+        return { width: scale * unitWidth, height: scale * unitHeight };
+    }
+
+    function changeCropDimension(value: number, axis: 'width' | 'height') {
+        const maxWidth = safeWidth - cropX;
+        const maxHeight = safeHeight - cropY;
+        if (cropTarget === 'image' && cropRatio) {
+            const [unitWidth, unitHeight] = cropRatio.split(':').map(Number);
+            const scale = value / (axis === 'width' ? unitWidth : unitHeight);
+            const fitted = resizeLockedCrop(scale * unitWidth, scale * unitHeight, maxWidth, maxHeight);
+            if (fitted) { setCropWidth(fitted.width); setCropHeight(fitted.height); }
+        } else if (axis === 'width') setCropWidth(Math.min(maxWidth, value));
+        else setCropHeight(Math.min(maxHeight, value));
+    }
+
     const updateCropInteraction = (clientX: number, clientY: number) => {
         const start = cropDragStartRef.current;
         if (!start || !cropInteraction || !cropPreviewRef.current) return;
@@ -297,6 +523,24 @@ export function ContextToolbar({
             const nextY = Math.min(Math.max(0, start.cropY + deltaY), Math.max(0, safeHeight - start.cropHeight));
             setCropX(nextX);
             setCropY(nextY);
+            return;
+        }
+
+        if (cropTarget === 'image' && cropRatio) {
+            const fromLeft = cropInteraction === 'nw' || cropInteraction === 'sw';
+            const fromTop = cropInteraction === 'nw' || cropInteraction === 'ne';
+            const anchorX = fromLeft ? start.cropX + start.cropWidth : start.cropX;
+            const anchorY = fromTop ? start.cropY + start.cropHeight : start.cropY;
+            const fitted = resizeLockedCrop(
+                start.cropWidth + (fromLeft ? -deltaX : deltaX), start.cropHeight + (fromTop ? -deltaY : deltaY),
+                fromLeft ? anchorX : safeWidth - anchorX, fromTop ? anchorY : safeHeight - anchorY,
+            );
+            if (fitted) {
+                setCropX(fromLeft ? anchorX - fitted.width : anchorX);
+                setCropY(fromTop ? anchorY - fitted.height : anchorY);
+                setCropWidth(fitted.width);
+                setCropHeight(fitted.height);
+            }
             return;
         }
 
@@ -332,10 +576,473 @@ export function ContextToolbar({
     if (element.type === 'image' || element.type === 'video' || element.type === 'image-generator') {
         const isImageGenerator = element.type === 'image-generator';
         const canUseImageActions = hasActionableImage;
+        const actionClass = "grid h-9 min-w-9 place-items-center rounded-lg px-2 text-gray-700 hover:bg-gray-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-white/10";
+        const menuClass = "block w-full rounded-md px-3 py-2 text-left text-sm hover:bg-gray-100 focus-visible:bg-gray-100 dark:hover:bg-white/10";
+        const panelPosition = `absolute left-1/2 z-50 -translate-x-1/2 max-w-[calc(100vw-1rem)] overflow-auto ${imagePanel?.opensAbove ? 'bottom-full mb-2' : 'top-full mt-2'}`;
+        const panelStyle = imagePanel ? { maxHeight: imagePanel.maxHeight, maxWidth: imagePanel.maxWidth } : undefined;
+        const openImageTool = (open: () => void) => {
+            setImageMenu(null);
+            setReplaceError('');
+            setSplitPanel(null);
+            setShowCropPanel(false);
+            setShowUpscalePanel(false);
+            setShowEditPanel(false);
+            open();
+        };
+        const openLayerEditor = (image = actionableImage, tool: 'layers' | 'cutout' = 'layers') => image?.content && openImageTool(() => {
+            layerEditorDirty.current = false;
+            layerEditorRef.current?.showModal();
+            setCutoutMode(tool === 'cutout');
+            setLayerEditorImage(image);
+        });
+        const openImageArtboard = () => {
+            if (!actionableImage?.content) return;
+            if (actionableImage.generationMetadata?.imageActionKind === 'artboard') {
+                openLayerEditor(actionableImage);
+                return;
+            }
+            const existing = canvasElements.find((node) => node.type === 'image' && node.content
+                && node.generationMetadata?.imageActionKind === 'artboard'
+                && node.generationMetadata.sourceElementId === actionableImage.id
+                && node.generationMetadata.sourceImageVersionId === displayedImageVersionId(actionableImage));
+            const board = existing ?? onCreateImageArtboard?.(actionableImage);
+            if (board) openLayerEditor(board);
+        };
+        const closeLayerEditor = () => {
+            if (layerEditorDirty.current && !window.confirm("放弃本次未保存的图层修改？")) return;
+            layerEditorRef.current?.close();
+        };
+        const toggleImageMenu = (menu: "tools" | "tags") => openImageTool(() => {
+            setArrangingImageTools(false);
+            setOrderSaveError(false);
+            if (menu === 'tools') setImageToolOrder(readImageToolOrder());
+            setImageMenu(imageMenu === menu ? null : menu);
+        });
+        const editImage = (mode: "angle" | "relight" | "enhance" | "restyle", prompt?: string) => {
+            if (actionableImage) openImageTool(() => onOpenImageEditMode?.(actionableImage, mode, prompt ?? actionableImage.prompt));
+        };
+        const openCrop = (target: typeof cropTarget) => openImageTool(() => {
+            setCropTarget(target);
+            setSelectionShape("rectangle");
+            setSelectionPoints([]);
+            setFreeCropOutlines([]);
+            setEditingCropOutline(null);
+            setCropX(0);
+            setCropY(0);
+            setCropRatio('');
+            setCropWidth(safeWidth);
+            setCropHeight(safeHeight);
+            setShowCropPanel(true);
+        });
+        const togglePin = (color: string) => {
+            const pins = new Set(element.colorPins ?? []);
+            const labels = { ...element.colorPinLabels };
+            if (pins.has(color)) { pins.delete(color); delete labels[color]; }
+            else {
+                pins.add(color);
+                const existing = canvasElements.find((node) => node.colorPins?.includes(color) && node.colorPinLabels?.[color]);
+                if (existing?.colorPinLabels?.[color]) labels[color] = existing.colorPinLabels[color];
+            }
+            onUpdate(element.id, { colorPins: [...pins], colorPinLabels: labels });
+        };
 
+        async function replaceImage(file: File) {
+            if (!onReplaceImage || replaceRequest.current) return;
+            const request = new AbortController();
+            replaceRequest.current = request;
+            setReplacingImage(true);
+            setReplaceError('');
+            try {
+                await onReplaceImage(element, file, request.signal);
+            } catch (error) {
+                if (!request.signal.aborted) setReplaceError(error instanceof Error ? error.message : '无法替换图片');
+            } finally {
+                replaceRequest.current = null;
+                if (!request.signal.aborted) setReplacingImage(false);
+            }
+        }
+
+        function openSplit(panel: 'custom' | 'quick') {
+            openImageTool(() => { setSplitError(''); setSplitPanel(panel); });
+        }
+        async function submitSplit(rows: number, columns: number, options?: ImageGridOptions) {
+            if (!actionableImage || !onSplitImageGrid || isSplitting) return;
+            setIsSplitting(true);
+            setSplitError('');
+            try {
+                await onSplitImageGrid(actionableImage, rows, columns, options);
+                setSplitPanel(null);
+            } catch (error) {
+                setSplitError(error instanceof Error ? error.message : '图片切分失败');
+            } finally {
+                setIsSplitting(false);
+            }
+        }
+        const openGrade = (mode: ColorGradeMode) => actionableImage?.content && openImageTool(() => {
+            setGrading({ source: actionableImage, mode });
+            gradeRef.current?.showModal();
+        });
+        const openPortrait = (tool: 'texture' | 'retouch') => actionableImage?.content && openImageTool(() => {
+            setPortrait({ source: actionableImage, tool });
+            portraitRef.current?.showModal();
+        });
+        const imageTools = [
+            { id: 'artboard', label: actionableImage?.generationMetadata?.imageActionKind === 'artboard' ? '打开画板节点' : '创建画板节点',
+                available: onCreateImageArtboard && onSaveImageLayerProject && onExportImageLayer && element.type === 'image',
+                run: openImageArtboard },
+            { id: 'markers', label: '标记模式', available: element.type === 'image', run: () => actionableImage && openImageTool(() => {
+                setMarkerSource(actionableImage);
+                markerRef.current?.showModal();
+            }) },
+            { id: 'highlight', label: '高亮显示', available: true, pressed: Boolean(element.imageHighlighted),
+                run: () => openImageTool(() => onUpdate(element.id, { imageHighlighted: !element.imageHighlighted })) },
+            { id: 'depth', label: '深度提取', available: onExportImageLayer && element.type === 'image', run: () => actionableImage && openImageTool(() => {
+                setDepthSource(actionableImage);
+                depthRef.current?.showModal();
+            }) },
+            { id: 'aspect-crop', label: '画幅裁切', available: onCrop, busy: isCropping, run: () => openCrop("image") },
+            { id: 'erase', label: '橡皮擦', available: onCreateInpaintSelection && element.type === 'image', run: () => actionableImage && openImageTool(() => {
+                setEraseSource(actionableImage);
+                eraseRef.current?.showModal();
+            }) },
+            { id: 'annotation', label: '标注工具', available: onExportImageLayer && element.type === 'image', run: () => actionableImage && openImageTool(() => {
+                setAnnotationSource(actionableImage);
+                annotationRef.current?.showModal();
+            }) },
+            { id: 'relight', label: '重打光', available: onOpenImageEditMode, run: () => editImage('relight') },
+            { id: 'portrait-texture', label: '人像质感调节', available: onOpenImageEditMode, run: () => openPortrait('texture') },
+            { id: 'portrait-retouch', label: '人像精修', available: onOpenImageEditMode, run: () => openPortrait('retouch') },
+            { id: 'emotion', label: '情绪调节', available: onOpenImageEditMode, run: () => actionableImage && openImageTool(() => {
+                setMoodSource(actionableImage);
+                moodRef.current?.showModal();
+            }) },
+            { id: 'color-grade', label: '调色编辑', available: onExportImageLayer, run: () => openGrade('color-grade') },
+            { id: 'lut-grade', label: 'LUT 调色', available: onExportImageLayer, run: () => openGrade('lut-grade') },
+            { id: 'panorama', label: '360 全景', available: onExportImageLayer && element.type === 'image', run: () => actionableImage && openImageTool(() => {
+                setPanoramaSource(actionableImage);
+                panoramaRef.current?.showModal();
+            }) },
+            { id: 'grid-split', label: '宫格切分', available: onSplitImageGrid, busy: isSplitting, run: () => openSplit('custom') },
+            { id: 'free-crop', label: '自由裁切', available: onFreeCrop, busy: isCropping, run: () => openCrop('free') },
+            { id: 'layers', label: '图层分解', available: onSaveImageLayerProject && onExportImageLayer, run: () => openLayerEditor() },
+            { id: 'outpaint', label: '智能扩图', available: onCreateInpaintSelection && element.type === 'image', run: () => actionableImage && openImageTool(() => {
+                setExpansionSource(actionableImage);
+                expansionRef.current?.showModal();
+            }) },
+            { id: 'smart-cutout', label: '智能抠图', available: onSaveImageLayerProject && onExportImageLayer, run: () => openLayerEditor(actionableImage, 'cutout') },
+            { id: 'text-edit', label: '文字编辑', available: onCreateInpaintSelection && element.type === 'image', run: () => actionableImage && openImageTool(() => {
+                setTextEditSource(actionableImage);
+                textEditRef.current?.showModal();
+            }) },
+            { id: 'move-object', label: '移动对象', available: onCreateInpaintSelection && element.type === 'image', run: () => actionableImage && openImageTool(() => {
+                setMoveSource(actionableImage);
+                moveRef.current?.showModal();
+            }) },
+            { id: 'json', label: '转成 JSON', available: onCreateImageJson, run: () => actionableImage && openImageTool(() => onCreateImageJson?.(actionableImage)) },
+            { id: 'quick-split', label: '快速切分', available: onSplitImageGrid, busy: isSplitting, run: () => openSplit('quick') },
+            { id: 'remove-bg', label: '去除背景', available: onRemoveBackground, busy: removingBackgroundBusy,
+                displayLabel: removingBackgroundBusy ? '去背景处理中或待核对…' : '去除背景 · ' + CREDIT_COSTS.removeBackground + ' 积分', run: () => void handleRemoveBackgroundClick() },
+        ];
+        const toolsById = new Map(imageTools.map((tool) => [tool.id, tool]));
+        const orderedImageTools = [...new Set([...imageToolOrder, ...toolsById.keys()])]
+            .flatMap((id) => { const tool = toolsById.get(id); return tool && canUseImageActions ? [tool] : []; });
+        const visibleToolIds = orderedImageTools.filter((tool) => tool.available).map((tool) => tool.id);
+        function storeImageToolOrder(order: string[]) {
+            setImageToolOrder(order);
+            try {
+                window.localStorage.setItem(IMAGE_TOOL_ORDER_KEY, JSON.stringify(order));
+                setOrderSaveError(false);
+            } catch {
+                setOrderSaveError(true);
+            }
+        }
+        function canMoveImageTool(id: string, direction: '顶部' | '上移' | '下移') {
+            const index = visibleToolIds.indexOf(id);
+            return index >= 0 && (direction === '下移' ? index < visibleToolIds.length - 1 : index > 0);
+        }
+        function moveImageTool(id: string, direction: '顶部' | '上移' | '下移') {
+            if (!canMoveImageTool(id, direction)) return;
+            const order = [...visibleToolIds];
+            const index = order.indexOf(id);
+            order.splice(index, 1);
+            order.splice(direction === '顶部' ? 0 : index + (direction === '上移' ? -1 : 1), 0, id);
+            let position = 0;
+            storeImageToolOrder(orderedImageTools.map((tool) => tool.available ? order[position++] : tool.id));
+        }
         return (
-            <div className="relative" onMouseDown={(e) => e.stopPropagation()}>
-                <div className="flex items-center gap-1 rounded-2xl border border-gray-200 bg-white/95 p-1.5 shadow-[0_14px_40px_rgba(15,23,42,0.12)] backdrop-blur-xl dark:border-white/10 dark:bg-black/76 dark:shadow-[0_20px_60px_rgba(0,0,0,0.4)]">
+            <div ref={imageToolbarRef} className="relative" onMouseDown={(e) => e.stopPropagation()} onWheel={element.type === 'image' ? (event) => event.stopPropagation() : undefined}>
+                <div className={`flex items-center gap-1 rounded-2xl border border-gray-200 bg-white/95 p-1.5 shadow-[0_14px_40px_rgba(15,23,42,0.12)] backdrop-blur-xl dark:border-white/10 dark:bg-black/76 dark:shadow-[0_20px_60px_rgba(0,0,0,0.4)] ${element.type === 'image' ? 'w-max max-w-full flex-wrap' : ''}`}>
+                    {element.type === 'image' && actionableImage ? (
+                        <>
+                            {onOpenImageEditMode && <button type="button" className={actionClass} title="角度调整" aria-label="角度调整" disabled={!canUseImageActions} onClick={() => editImage('angle')}><Box size={17} /></button>}
+                            {onCreateInpaintSelection && <button type="button" className={actionClass} title="框选裁剪区域" aria-label="框选裁剪区域" disabled={!canUseImageActions} onClick={() => openCrop('inpaint')}><Scissors size={17} /></button>}
+                            {onGenerateFromImage && <button type="button" className={actionClass} title="智能改图" aria-label="智能改图" disabled={!canUseImageActions} onClick={() => openImageTool(() => { setEditPrompt(''); setShowEditPanel(!showEditPanel); })}><Wand2 size={17} /></button>}
+                            {onSaveImageLayerProject && onExportImageLayer && <button type="button" className={actionClass} aria-label="图层编辑" title="图层编辑" disabled={!canUseImageActions} onClick={() => openLayerEditor()}>Ps</button>}
+                            <button type="button" className={actionClass} title="更多图片工具" aria-label="更多图片工具" aria-expanded={imageMenu === 'tools'} onClick={() => toggleImageMenu('tools')}><MoreHorizontal size={18} /></button>
+                            {onUpscale && <button type="button" className={actionClass} title={`高清放大 · ${getUpscaleCreditCost(selectedUpscale)} 积分起`} aria-label="高清放大" disabled={!canUseImageActions || isUpscaling || imageToolBusy} onClick={() => openImageTool(() => setShowUpscalePanel(!showUpscalePanel))}>HD</button>}
+                            <button type="button" className={actionClass} title="添加标签" aria-label="添加标签" aria-expanded={imageMenu === 'tags'} onClick={() => toggleImageMenu('tags')}><Tag size={17} /></button>
+                            {onReplaceImage && isImportedImage(element) && <>
+                                <button type="button" className={actionClass} title="替换图片" aria-label="替换图片" disabled={replacingImage} onClick={() => openImageTool(() => replaceInput.current?.click())}>
+                                    {replacingImage ? <Loader2 size={17} className="animate-spin" /> : <Replace size={17} />}
+                                </button>
+                                <input ref={replaceInput} type="file" accept="image/*" hidden onChange={(event) => {
+                                    const file = event.currentTarget.files?.[0];
+                                    event.currentTarget.value = '';
+                                    if (file) void replaceImage(file);
+                                }} />
+                            </>}
+                            <button type="button" className={actionClass} title="下载" aria-label="下载" disabled={!canUseImageActions} onClick={() => openImageTool(handleDownload)}><Download size={17} /></button>
+                            <button type="button" className={actionClass} title="全屏" aria-label="全屏" disabled={!canUseImageActions} onClick={() => openImageTool(() => imagePreviewRef.current?.showModal())}><Maximize size={17} /></button>
+                            {replaceError && <p role="alert" className={`${panelPosition} w-64 rounded-lg bg-slate-950 px-3 py-2 text-xs text-white shadow-lg`} style={panelStyle}>{replaceError}</p>}
+                            {imageMenu && (
+                                <div className={`${panelPosition} max-h-[min(55vh,24rem)] w-56 rounded-xl border border-gray-200 bg-white p-1.5 shadow-xl dark:border-white/10 dark:bg-slate-900 dark:text-slate-100`} style={imagePanel ? { ...panelStyle, maxHeight: `min(55vh, 24rem, ${imagePanel.maxHeight}px)` } : undefined} onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); setImageMenu(null); } }}>
+                                    {imageMenu === 'tags' ? (
+                                        <div className="flex flex-wrap gap-2 p-2">
+                                            {CANVAS_PIN_COLORS.map((color) => <button key={color.id} type="button" title={color.name} aria-label={color.name} aria-pressed={element.colorPins?.includes(color.id) ?? false} onClick={() => togglePin(color.id)} style={{ backgroundColor: color.hex }} className="h-6 w-6 rounded-full ring-offset-2 aria-pressed:ring-2 aria-pressed:ring-sky-500" />)}
+                                        </div>
+                                    ) : (
+                                        <>
+                                            {orderedImageTools.filter((tool) => tool.available).map((tool) => (
+                                                <div key={tool.id}>
+                                                    {arrangingImageTools ? (
+                                                        <div className="flex flex-wrap items-center gap-1 px-2 py-1.5 text-xs">
+                                                            <span className="mr-auto">{tool.label}</span>
+                                                            {(['顶部', '上移', '下移'] as const).map((direction) => (
+                                                                <button
+                                                                    key={direction}
+                                                                    type="button"
+                                                                    className="rounded px-1.5 py-1 hover:bg-gray-100 disabled:opacity-40 dark:hover:bg-white/10"
+                                                                    aria-label={tool.label + ' ' + direction}
+                                                                    disabled={canMoveImageTool(tool.id, direction) === false}
+                                                                    onClick={() => moveImageTool(tool.id, direction)}
+                                                                >{direction}</button>
+                                                            ))}
+                                                        </div>
+                                                    ) : (
+                                                        <button type="button" className={menuClass + ' aria-pressed:text-amber-600 dark:aria-pressed:text-amber-400'} disabled={tool.busy} aria-pressed={tool.pressed} onClick={tool.run}>{tool.displayLabel ?? tool.label}</button>
+                                                    )}
+                                                </div>
+                                            ))}
+                                            <button type="button" className={menuClass} aria-expanded={arrangingImageTools} onClick={() => setArrangingImageTools(!arrangingImageTools)}>
+                                                {arrangingImageTools ? '完成排列' : '排列顺序'}
+                                            </button>
+                                            {arrangingImageTools && <button type="button" className={menuClass} onClick={() => storeImageToolOrder([])}>恢复默认顺序</button>}
+                                            {orderSaveError && <p role="status" className="px-3 text-xs text-red-600">浏览器无法保存顺序，本次仍可调整。</p>}
+                                            <div className="my-1 border-t border-gray-200 dark:border-white/10" />
+                                            {onStartObjectAnnotation && <button type="button" className={menuClass} onClick={() => openImageTool(() => onStartObjectAnnotation(actionableImage))}>局部编辑</button>}
+                                            {onConnectFlow && <button type="button" className={menuClass} onClick={() => openImageTool(() => onConnectFlow(element))}>作为视频参考</button>}
+                                            {onDuplicate && <button type="button" className={menuClass} onClick={() => openImageTool(() => onDuplicate(element))}>复制节点</button>}
+                                            <button type="button" className={menuClass} onClick={() => openImageTool(() => { void handleCopyContent(); })}>复制内容</button>
+                                            <button type="button" className={menuClass} onClick={() => openImageTool(() => onDelete(element.id))}>删除</button>
+                                        </>
+                                    )}
+                                </div>
+                            )}
+                            <dialog ref={layerEditorRef} aria-label={cutoutMode ? '智能抠图' : '图层编辑'} onClose={() => { setLayerEditorImage(undefined); layerEditorDirty.current = false; }} onCancel={(event) => { event.preventDefault(); closeLayerEditor(); }} onKeyDown={(event) => event.stopPropagation()} className="m-auto max-h-[92vh] w-[min(70rem,95vw)] overflow-auto rounded-xl bg-slate-950 p-4 text-white backdrop:bg-black/80">
+                                <header className="sticky top-0 z-10 -mx-4 -mt-4 mb-4 flex items-center justify-between bg-slate-950 px-4 py-4">
+                                    <h2 className="font-semibold">{cutoutMode ? '智能抠图' : layerEditorImage?.generationMetadata?.imageActionKind === 'artboard' ? '画板编辑' : '图层编辑'}</h2>
+                                    {layerEditorImage?.generationMetadata?.imageActionKind === 'artboard' && <button type="button" className="ml-auto mr-4 text-sm text-sky-300" onClick={() => {
+                                        if (layerEditorDirty.current && !window.confirm('切换到文字与标注？未保存的图层修改会丢失。')) return;
+                                        const board = canvasElements.find((node) => node.id === layerEditorImage.id);
+                                        if (!board) return;
+                                        layerEditorRef.current?.close();
+                                        setAnnotationSource(board);
+                                        annotationRef.current?.showModal();
+                                    }}>文字与标注</button>}
+                                    <button type="button" aria-label="关闭图层编辑" onClick={closeLayerEditor}><X size={20} /></button>
+                                </header>
+                                {layerEditorImage?.content && onSaveImageLayerProject && onExportImageLayer && <ImageLayerEditor key={layerEditorImage.id + ':' + displayedImageVersionId(layerEditorImage)}
+                                    src={layerEditorImage.content}
+                                    project={layerEditorImage.imageLayerProject}
+                                    cutoutMode={cutoutMode}
+                                    onBackgroundFill={onCreateInpaintSelection ? (mask) => onCreateInpaintSelection(layerEditorImage, mask, true) : undefined}
+                                    backgroundResult={canvasElements.findLast((node) => node.type === 'image' && node.content
+                                        && node.generationMetadata?.imageActionKind === 'background-fill'
+                                        && node.generationMetadata.sourceElementId === layerEditorImage.id
+                                        && node.generationMetadata.sourceImageVersionId === displayedImageVersionId(layerEditorImage))}
+                                    cutoutSource={{ projectId, nodeId: layerEditorImage.id, versionId: displayedImageVersionId(layerEditorImage) }}
+                                    imageRuns={imageRuns}
+                                    onDecomposeImageLayers={onDecomposeImageLayers ? options => onDecomposeImageLayers({ ...layerEditorImage,
+                                      imageToolRequestId: canvasElements.find(node=>node.id===layerEditorImage.id)?.imageToolRequestId },options) : undefined}
+                                    cutoutResult={canvasElements.findLast((node) => node.type === 'image' && node.content
+                                        && node.generationMetadata?.imageActionKind === IMAGE_CUTOUT_ACTION
+                                        && node.generationMetadata.sourceElementId === layerEditorImage.id
+                                        && node.generationMetadata.sourceImageVersionId === displayedImageVersionId(layerEditorImage))}
+                                    onDirtyChange={(dirty) => { layerEditorDirty.current = dirty; }}
+                                    onSave={(project) => onSaveImageLayerProject(layerEditorImage, project)}
+                                    onExport={(png, width, height, name) => { onExportImageLayer(layerEditorImage, png, width, height, name); layerEditorRef.current?.close(); }}
+                                />}
+                            </dialog>
+                            <dialog ref={markerRef} aria-label="标记模式" onClose={() => { setMarkerSource(undefined); markerDirty.current = false; }} onCancel={(event) => { event.preventDefault(); closeMarkers(); }}
+                                onKeyDown={(event) => event.stopPropagation()}
+                                className="m-auto max-h-[92vh] w-[min(68rem,95vw)] overflow-auto rounded-xl bg-slate-950 p-4 text-white backdrop:bg-black/80">
+                                <header className="mb-4 flex items-center justify-between">
+                                    <h2 className="font-semibold">标记模式</h2>
+                                    <button type="button" aria-label="关闭标记模式" onClick={closeMarkers}><X size={20} /></button>
+                                </header>
+                                {markerSource?.content && <ImageMarkerEditor key={markerSource.id + ':' + displayedImageVersionId(markerSource)} src={markerSource.content} initialMarkers={markerSource.imageMarkers} onDirtyChange={(dirty) => { markerDirty.current = dirty; }}
+                                    onSave={(markers) => saveImageNotes(markerSource, { imageMarkers: markers })}
+                                    onReference={onGenerateFromImage ? (prompt) => {
+                                        markerRef.current?.close();
+                                        onGenerateFromImage({ ...markerSource, type: 'image-generator', content: prompt });
+                                    } : undefined} />}
+                            </dialog>
+                            <dialog ref={panoramaRef} aria-label="360 全景" onClose={() => setPanoramaSource(undefined)}
+                                onKeyDown={(event) => event.stopPropagation()}
+                                className="m-auto max-h-[92vh] w-[min(76rem,95vw)] overflow-auto rounded-xl bg-slate-950 p-4 text-white backdrop:bg-black/80">
+                                <header className="mb-4 flex items-center justify-between">
+                                    <h2 className="font-semibold">360 全景</h2>
+                                    <button type="button" aria-label="关闭全景" onClick={() => panoramaRef.current?.close()}><X size={20} /></button>
+                                </header>
+                                {panoramaSource?.content && onExportImageLayer && <PanoramaCaptureEditor src={panoramaSource.content}
+                                    onGeneratePanorama={onGeneratePanorama ? () => {
+                                        panoramaRef.current?.close();
+                                        onGeneratePanorama(panoramaSource);
+                                    } : undefined}
+                                    onExport={(png, width, height) => {
+                                        onExportImageLayer(panoramaSource, png, width, height, '全景视角', 'panorama-capture');
+                                        panoramaRef.current?.close();
+                                    }} />}
+                            </dialog>
+                            <dialog ref={depthRef} aria-label="深度提取" onClose={() => setDepthSource(undefined)}
+                                onKeyDown={(event) => event.stopPropagation()}
+                                className="m-auto max-h-[92vh] w-[min(70rem,95vw)] overflow-auto rounded-xl bg-slate-950 p-4 text-white backdrop:bg-black/80">
+                                <header className="mb-4 flex items-center justify-between">
+                                    <h2 className="font-semibold">深度提取</h2>
+                                    <button type="button" aria-label="关闭深度提取" onClick={() => depthRef.current?.close()}><X size={20} /></button>
+                                </header>
+                                {depthSource?.content && onExportImageLayer && <ImageDepthEditor key={depthSource.id + ':' + displayedImageVersionId(depthSource)} src={depthSource.content}
+                                    onExport={(png, width, height) => {
+                                        onExportImageLayer(depthSource, png, width, height, '相对深度图', 'depth');
+                                        depthRef.current?.close();
+                                    }} />}
+                            </dialog>
+                            <dialog ref={moodRef} aria-label="情绪调节" onClose={() => setMoodSource(undefined)}
+                                onKeyDown={(event) => event.stopPropagation()}
+                                className="m-auto max-h-[92vh] w-[min(64rem,95vw)] overflow-auto rounded-xl bg-slate-950 p-4 text-white backdrop:bg-black/80">
+                                <header className="mb-4 flex items-center justify-between">
+                                    <h2 className="font-semibold">情绪调节</h2>
+                                    <button type="button" aria-label="关闭情绪调节" onClick={() => moodRef.current?.close()}><X size={20} /></button>
+                                </header>
+                                {moodSource?.content && onOpenImageEditMode && <ImageMoodEditor src={moodSource.content}
+                                    onCreate={(prompt) => {
+                                        const source = resolveImageReference(canvasElements, moodSource.id, displayedImageVersionId(moodSource));
+                                        if (!source?.content) throw new Error('找不到用于情绪调节的图片版本。');
+                                        moodRef.current?.close();
+                                        onOpenImageEditMode(source, 'restyle', prompt);
+                                    }} />}
+                            </dialog>
+                            <dialog ref={portraitRef} aria-label={portraitTitle} onClose={() => setPortrait(undefined)}
+                                onKeyDown={(event) => event.stopPropagation()}
+                                className="m-auto max-h-[92vh] w-[min(64rem,95vw)] overflow-auto rounded-xl bg-slate-950 p-4 text-white backdrop:bg-black/80">
+                                <header className="mb-4 flex items-center justify-between">
+                                    <h2 className="font-semibold">{portraitTitle}</h2>
+                                    <button type="button" aria-label={'关闭' + portraitTitle} onClick={() => portraitRef.current?.close()}><X size={20} /></button>
+                                </header>
+                                {portrait?.source.content && onOpenImageEditMode && <PortraitEditor key={portrait.tool + ':' + portrait.source.id + ':' + displayedImageVersionId(portrait.source)} src={portrait.source.content}
+                                    onCreate={(prompt) => {
+                                        const source = resolveImageReference(canvasElements, portrait.source.id, displayedImageVersionId(portrait.source));
+                                        if (!source?.content) throw new Error('找不到用于' + portraitTitle + '的图片版本。');
+                                        portraitRef.current?.close();
+                                        onOpenImageEditMode(source, 'enhance', prompt);
+                                    }} />}
+                            </dialog>
+                            <dialog ref={textEditRef} aria-label="文字编辑" onClose={() => setTextEditSource(undefined)}
+                                onKeyDown={(event) => event.stopPropagation()}
+                                className="m-auto max-h-[92vh] w-[min(68rem,95vw)] overflow-auto rounded-xl bg-slate-950 p-4 text-white backdrop:bg-black/80">
+                                <header className="mb-4 flex items-center justify-between">
+                                    <h2 className="font-semibold">文字编辑</h2>
+                                    <button type="button" aria-label="关闭文字编辑" onClick={() => textEditRef.current?.close()}><X size={20} /></button>
+                                </header>
+                                {textEditSource?.content && onCreateInpaintSelection && <ImageTextEditor src={textEditSource.content}
+                                    onCreate={(mask, edit) => {
+                                        const source = resolveImageReference(canvasElements, textEditSource.id, displayedImageVersionId(textEditSource));
+                                        if (!source?.content) throw new Error('找不到待编辑的图片版本。');
+                                        textEditRef.current?.close();
+                                        onCreateInpaintSelection(source, mask, true, edit);
+                                    }} />}
+                            </dialog>
+                            <dialog ref={moveRef} aria-label="移动对象" onClose={() => setMoveSource(undefined)}
+                                onKeyDown={(event) => event.stopPropagation()}
+                                className="m-auto max-h-[92vh] w-[min(68rem,95vw)] overflow-auto rounded-xl bg-slate-950 p-4 text-white backdrop:bg-black/80">
+                                <header className="mb-4 flex items-center justify-between">
+                                    <h2 className="font-semibold">移动对象</h2>
+                                    <button type="button" aria-label="关闭移动对象" onClick={() => moveRef.current?.close()}><X size={20} /></button>
+                                </header>
+                                {moveSource?.content && onCreateInpaintSelection && <ImageMoveEditor src={moveSource.content}
+                                    onCreate={(mask, move) => {
+                                        const current = canvasElements.find((node) => node.id === moveSource.id);
+                                        if (!current || current.content !== moveSource.content || displayedImageVersionId(current) !== displayedImageVersionId(moveSource)) {
+                                            throw new Error('图片版本已变化，请重新打开移动对象。');
+                                        }
+                                        moveRef.current?.close();
+                                        onCreateInpaintSelection(current, mask, true, move);
+                                    }} />}
+                            </dialog>
+                            <dialog ref={expansionRef} aria-label="智能扩图" onClose={() => setExpansionSource(undefined)}
+                                onKeyDown={(event) => event.stopPropagation()}
+                                className="m-auto max-h-[92vh] w-[min(68rem,95vw)] overflow-auto rounded-xl bg-slate-950 p-4 text-white backdrop:bg-black/80">
+                                <header className="mb-4 flex items-center justify-between">
+                                    <h2 className="font-semibold">智能扩图</h2>
+                                    <button type="button" aria-label="关闭智能扩图" onClick={() => expansionRef.current?.close()}><X size={20} /></button>
+                                </header>
+                                {expansionSource?.content && onCreateInpaintSelection && <ImageExpansionEditor src={expansionSource.content}
+                                    onCreate={(output) => {
+                                        const current = canvasElements.find((node) => node.id === expansionSource.id);
+                                        if (!current || current.content !== expansionSource.content || displayedImageVersionId(current) !== displayedImageVersionId(expansionSource)) {
+                                            throw new Error('图片版本已变化，请重新打开智能扩图。');
+                                        }
+                                        expansionRef.current?.close();
+                                        onCreateInpaintSelection(current, output.mask, true, output);
+                                    }} />}
+                            </dialog>
+                            <dialog ref={eraseRef} aria-label="橡皮擦" onClose={() => setEraseSource(undefined)}
+                                onKeyDown={(event) => event.stopPropagation()}
+                                className="m-auto max-h-[92vh] w-[min(68rem,95vw)] overflow-auto rounded-xl bg-slate-950 p-4 text-white backdrop:bg-black/80">
+                                <header className="mb-4 flex items-center justify-between">
+                                    <h2 className="font-semibold">橡皮擦</h2>
+                                    <button type="button" aria-label="关闭橡皮擦" onClick={() => eraseRef.current?.close()}><X size={20} /></button>
+                                </header>
+                                {eraseSource?.content && onCreateInpaintSelection && <ImageAnnotationEditor key={eraseSource.id + ':' + displayedImageVersionId(eraseSource)} src={eraseSource.content}
+                                    onMask={(mask) => {
+                                        const current = canvasElements.find((node) => node.id === eraseSource.id);
+                                        if (!current || displayedImageVersionId(current) !== displayedImageVersionId(eraseSource)) throw new Error('图片版本已变化，请重新打开橡皮擦。');
+                                        eraseRef.current?.close();
+                                        onCreateInpaintSelection(eraseSource, mask, true, { kind: 'erase' });
+                                    }} />}
+                            </dialog>
+                            <dialog ref={annotationRef} aria-label="标注工具" onClose={() => { setAnnotationSource(undefined); annotationDirty.current = false; }} onCancel={(event) => { event.preventDefault(); closeAnnotations(); }}
+                                onKeyDown={(event) => event.stopPropagation()}
+                                className="m-auto max-h-[92vh] w-[min(68rem,95vw)] overflow-auto rounded-xl bg-slate-950 p-4 text-white backdrop:bg-black/80">
+                                <header className="mb-4 flex items-center justify-between">
+                                    <h2 className="font-semibold">标注工具</h2>
+                                    <button type="button" aria-label="关闭标注工具" onClick={closeAnnotations}><X size={20} /></button>
+                                </header>
+                                {annotationSource?.content && onExportImageLayer && <ImageAnnotationEditor key={annotationSource.id + ':' + displayedImageVersionId(annotationSource)} src={annotationSource.content} initial={annotationSource.imageAnnotations} onDirtyChange={(dirty) => { annotationDirty.current = dirty; }}
+                                    onSave={(annotations) => saveImageNotes(annotationSource, { imageAnnotations: annotations })}
+                                    onExport={(png, width, height) => {
+                                        onExportImageLayer(annotationSource, png, width, height, '标注图片', 'annotation');
+                                        annotationRef.current?.close();
+                                    }} />}
+                            </dialog>
+                            <dialog ref={gradeRef} aria-label={grading?.mode === 'lut-grade' ? 'LUT 调色' : '调色编辑'}
+                                onClose={() => setGrading(undefined)} onKeyDown={(event) => event.stopPropagation()}
+                                className="m-auto max-h-[92vh] w-[min(68rem,95vw)] overflow-auto rounded-xl bg-slate-950 p-4 text-white backdrop:bg-black/80">
+                                <header className="mb-4 flex items-center justify-between">
+                                    <h2 className="font-semibold">{grading?.mode === 'lut-grade' ? 'LUT 调色' : '调色编辑'}</h2>
+                                    <button type="button" aria-label="关闭调色" onClick={() => gradeRef.current?.close()}><X size={20} /></button>
+                                </header>
+                                {grading?.source.content && onExportImageLayer && <ImageColorGrade key={grading.mode + ':' + grading.source.id + ':' + displayedImageVersionId(grading.source)} src={grading.source.content} mode={grading.mode} onExport={(png, width, height) => {
+                                    onExportImageLayer(grading.source, png, width, height, grading.mode === 'lut-grade' ? 'LUT 调色' : '调色编辑', grading.mode);
+                                    gradeRef.current?.close();
+                                }} />}
+                            </dialog>
+                            <dialog ref={imagePreviewRef} aria-label="图片全屏预览" className="m-auto max-h-[95vh] max-w-[95vw] rounded-xl bg-slate-950 p-3 text-white backdrop:bg-black/80" onKeyDown={(event) => event.stopPropagation()}>
+                                <div className="mb-2 flex justify-end"><button type="button" aria-label="关闭预览" onClick={() => imagePreviewRef.current?.close()}><X size={20} /></button></div>
+                                {typeof actionableImage.content === 'string' && <img src={actionableImage.content} alt="当前画布图片" loading="lazy" className="max-h-[85vh] max-w-[90vw] object-contain" />}
+                            </dialog>
+                        </>
+                    ) : <>
                     <div className="flex items-center gap-2 px-2 py-1 text-xs text-gray-600">
                         <span className="font-mono">
                             {Math.round(actionableImage?.originalWidth || element.originalWidth || element.width || 0)} × {Math.round(actionableImage?.originalHeight || element.originalHeight || element.height || 0)}
@@ -364,7 +1071,7 @@ export function ContextToolbar({
                                 : 'text-gray-300 cursor-not-allowed dark:text-slate-600'
                         }`}
                         title={canUseImageActions ? (isRemovingBg ? '去背景处理中...' : '去背景 · 3 积分') : '当前图像生成器未绑定可用参考图'}
-                        disabled={!canUseImageActions || !onRemoveBackground || isRemovingBg}
+                        disabled={!canUseImageActions || !onRemoveBackground || removingBackgroundBusy}
                     >
                         {isRemovingBg ? <Loader2 size={18} className="animate-spin" /> : <RemoveBackgroundIcon className="h-[18px] w-[18px]" />}
                     </button>
@@ -372,6 +1079,7 @@ export function ContextToolbar({
                     <button
                         onClick={() => {
                             if (!canUseImageActions || !onCrop) return;
+                            setCropTarget('image');
                             setCropX(0);
                             setCropY(0);
                             setCropWidth(safeWidth);
@@ -406,7 +1114,7 @@ export function ContextToolbar({
                                 : 'text-gray-300 cursor-not-allowed dark:text-slate-600'
                         }`}
                         title={canUseImageActions ? `超分 · ${getUpscaleCreditCost(selectedUpscale)} 积分起` : '当前图像生成器未绑定可用参考图'}
-                        disabled={!canUseImageActions || !onUpscale || isUpscaling}
+                        disabled={!canUseImageActions || !onUpscale || isUpscaling || imageToolBusy}
                     >
                         <UpscaleIcon className="w-4 h-4" />
                     </button>
@@ -509,16 +1217,7 @@ export function ContextToolbar({
                     )}
 
                     <button
-                        onClick={async () => {
-                            try {
-                                const rawClipboardValue = element.finalPrompt || element.prompt || element.initialPrompt || actionableImage?.prompt || actionableImage?.content || element.content || '';
-                                const clipboardText = typeof rawClipboardValue === 'string' ? rawClipboardValue : JSON.stringify(rawClipboardValue);
-                                if (!clipboardText) return;
-                                await navigator.clipboard.writeText(clipboardText);
-                            } catch {
-                                // ignore clipboard failures
-                            }
-                        }}
+                        onClick={handleCopyContent}
                         className="p-2 hover:bg-gray-50 rounded-lg text-gray-700 transition-colors dark:text-slate-200 dark:hover:bg-white/8"
                         title="复制内容"
                     >
@@ -540,14 +1239,33 @@ export function ContextToolbar({
                     >
                         <Trash2 size={18} />
                     </button>
+                    </>}
                 </div>
 
+                {splitPanel && (
+                    <div className={`${panelPosition} w-64 space-y-3 rounded-xl border border-gray-200 bg-white p-3 text-sm text-gray-800 shadow-xl dark:border-white/10 dark:bg-slate-900 dark:text-slate-100`} style={panelStyle}>
+                        <div className="flex items-center justify-between">
+                            <strong>{splitPanel === 'custom' ? '宫格切分' : '快速切分'}</strong>
+                            <button type="button" aria-label="关闭切分" onClick={() => setSplitPanel(null)}><X size={15} /></button>
+                        </div>
+                        {splitPanel === 'custom' ? (
+                            actionableImage?.content && <ImageGridEditor key={displayedImageVersionId(actionableImage)} src={actionableImage.content}
+                                busy={isSplitting} onSplit={(rows, columns, options) => void submitSplit(rows, columns, options)} />
+                        ) : <div className="flex flex-wrap gap-2">
+                            {([[1, 2], [2, 1], [2, 2], [3, 3]] as const).map(([rows, columns]) => (
+                                <button key={rows + ':' + columns} type="button" disabled={isSplitting} onClick={() => void submitSplit(rows, columns)} className="rounded border px-2 py-1 hover:bg-sky-100 disabled:opacity-50 dark:hover:bg-white/10" aria-label={rows + ' 行 ' + columns + ' 列'}>{rows} × {columns}</button>
+                            ))}
+                        </div>}
+                        {isSplitting && <p role="status">正在切分图片…</p>}
+                        {splitError && <p role="alert" className="text-red-500">{splitError}</p>}
+                    </div>
+                )}
                 {showCropPanel && (
-                    <div className="absolute top-full left-1/2 -translate-x-1/2 mt-2 w-72 bg-white rounded-xl shadow-xl border border-gray-200 p-3 z-50">
+                    <div className={`${panelPosition} w-72 rounded-xl border border-gray-200 bg-white p-3 shadow-xl`} style={panelStyle}>
                         <div className="flex items-center justify-between mb-3">
                             <span className="text-sm font-semibold text-gray-800 flex items-center gap-1.5">
                                 <CropIcon className="w-4 h-4 text-gray-700" />
-                                裁切
+                                {cropTarget === "inpaint" ? "框选裁剪区域" : cropTarget === "free" ? "自由裁切" : "裁切"}
                             </span>
                             <button
                                 onClick={() => setShowCropPanel(false)}
@@ -557,13 +1275,51 @@ export function ContextToolbar({
                             </button>
                         </div>
 
+                        {cropTarget === 'image' && <label className="mb-3 flex items-center justify-between gap-2 text-sm text-slate-700">
+                            锁定裁切比例
+                            <select className="rounded border border-slate-300 px-2 py-1" value={cropRatio} onChange={(event) => {
+                                const value = event.target.value;
+                                setCropRatio(value);
+                                if (!value) return;
+                                const [unitWidth, unitHeight] = value.split(':').map(Number);
+                                const scale = Math.floor(Math.min(safeWidth / unitWidth, safeHeight / unitHeight));
+                                const width = scale * unitWidth;
+                                const height = scale * unitHeight;
+                                setCropX(Math.floor((safeWidth - width) / 2));
+                                setCropY(Math.floor((safeHeight - height) / 2));
+                                setCropWidth(width);
+                                setCropHeight(height);
+                            }}>
+                                <option value="">自由比例</option>
+                                {['1:1', '4:3', '3:4', '3:2', '2:3', '16:9', '9:16'].map((ratio) => {
+                                    const [width, height] = ratio.split(':').map(Number);
+                                    return <option key={ratio} value={ratio} disabled={width > safeWidth || height > safeHeight}>{ratio}</option>;
+                                })}
+                            </select>
+                        </label>}
+                        {cropTarget === 'inpaint' && (
+                            <div className="mb-3 flex gap-2 text-xs">
+                                {(['rectangle', 'ellipse', 'polygon'] as const).map((shape) => (
+                                    <button key={shape} type="button" aria-pressed={selectionShape === shape} className="rounded border px-2 py-1 text-slate-800 aria-pressed:border-sky-600 aria-pressed:bg-sky-100" onClick={() => setSelectionShape(shape)}>{shape === 'rectangle' ? '矩形选区' : shape === 'ellipse' ? '圆形选区' : '钢笔选区'}</button>
+                                ))}
+                            </div>
+                        )}
                         <div className="mb-3 flex flex-col items-center">
                             <div
                                 ref={cropPreviewRef}
-                                className={`relative border border-gray-200 rounded-lg overflow-hidden bg-gray-50 ${cropInteraction ? 'cursor-grabbing' : 'cursor-crosshair'}`}
+                                className={`relative ring-1 ring-gray-200 rounded-lg overflow-hidden bg-gray-50 ${cropInteraction ? 'cursor-grabbing' : 'cursor-crosshair'}`}
                                 style={{ width: previewWidth, height: previewHeight }}
                                 onMouseDown={(e) => {
-                                    if (e.target !== e.currentTarget) return;
+                                    if (e.target !== e.currentTarget || e.button !== 0) return;
+                                    if (drawingPolygon) {
+                                        const rect = e.currentTarget.getBoundingClientRect();
+                                        const point = {
+                                            x: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
+                                            y: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)),
+                                        };
+                                        if (!isCropping && (editingCropOutline !== null || freeCropOutlines.length < 8)) setSelectionPoints((previous) => previous.length < 512 ? [...previous, point] : previous);
+                                        return;
+                                    }
                                     updateCropFromPointer(e.clientX, e.clientY);
                                 }}
                                 onMouseMove={(e) => {
@@ -590,9 +1346,18 @@ export function ContextToolbar({
 
                                 <div className="absolute inset-0 bg-black/35 pointer-events-none" />
 
-                                <div
+                                {drawingPolygon ? (
+                                    <svg aria-hidden="true" className="pointer-events-none absolute inset-0 h-full w-full" viewBox={["0", "0", previewWidth, previewHeight].join(" ")}>
+                                        {freeCropOutlines.map((outline, index) => <polygon key={index} points={outline.map(({x,y}) => [x * previewWidth, y * previewHeight].join(",")).join(" ")} fill={index === editingCropOutline ? "#fbbf2420" : "#38bdf855"} stroke={index === editingCropOutline ? "#fbbf24" : "#e0f2fe"} strokeWidth="2" />)}
+                                        {selectionPoints.length > 1 && (
+                                            <polyline points={selectionPoints.map(({ x, y }) => [x * previewWidth, y * previewHeight].join(",")).join(" ")} fill={selectionPoints.length > 2 ? "#38bdf855" : "none"} stroke="#e0f2fe" strokeWidth="2" />
+                                        )}
+                                        {selectionPoints.map(({ x, y }, index) => <circle key={index} cx={x * previewWidth} cy={y * previewHeight} r="2.5" fill="#fff" />)}
+                                    </svg>
+                                ) : <div
                                     className="absolute border-2 border-white shadow-[0_0_0_9999px_rgba(0,0,0,0.15)]"
                                     style={{
+                                        borderRadius: cropTarget === "inpaint" && selectionShape === "ellipse" ? "50%" : undefined,
                                         left: `${(cropX / safeWidth) * previewWidth}px`,
                                         top: `${(cropY / safeHeight) * previewHeight}px`,
                                         width: `${(cropWidth / safeWidth) * previewWidth}px`,
@@ -619,14 +1384,48 @@ export function ContextToolbar({
                                             }}
                                         />
                                     ))}
-                                </div>
+                                </div>}
                             </div>
-                            <p className="mt-2 text-center text-xs text-gray-400 dark:text-gray-500">
+                            {drawingPolygon ? (
+                                <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-gray-600">
+                                    <span>沿轮廓点击至少三个点。</span>
+                                    {cropTarget === "free" && <>
+                                        <button type="button" className="rounded border px-2 py-1 disabled:opacity-40"
+                                            disabled={isCropping || selectionPoints.length < 3 || (editingCropOutline === null && freeCropOutlines.length >= 8)}
+                                            onClick={() => {
+                                                setFreeCropOutlines((outlines) => editingCropOutline === null
+                                                    ? [...outlines, selectionPoints]
+                                                    : outlines.map((outline, index) => index === editingCropOutline ? selectionPoints : outline));
+                                                setEditingCropOutline(null);
+                                                setSelectionPoints([]);
+                                            }}>{editingCropOutline === null ? '加入选区' : '保存重画'}</button>
+                                        {(editingCropOutline !== null || selectionPoints.length > 0) && <button type="button"
+                                            className="rounded border px-2 py-1" disabled={isCropping}
+                                            onClick={() => { setEditingCropOutline(null); setSelectionPoints([]); }}>取消当前选区</button>}
+                                        <div className="w-full space-y-1">
+                                            {freeCropOutlines.map((_, index) => (
+                                                <div key={index} className="flex items-center gap-2">
+                                                    <span className="mr-auto">{editingCropOutline === index ? '重画选区 ' : '选区 '}{index + 1}</span>
+                                                    <button type="button" className="rounded border px-2 py-1 disabled:opacity-40"
+                                                        aria-label={'重画选区 ' + (index + 1)}
+                                                        disabled={isCropping || editingCropOutline !== null || selectionPoints.length > 0}
+                                                        onClick={() => setEditingCropOutline(index)}>重画</button>
+                                                    <button type="button" className="rounded border px-2 py-1 disabled:opacity-40"
+                                                        aria-label={'删除选区 ' + (index + 1)}
+                                                        disabled={isCropping || editingCropOutline !== null || selectionPoints.length > 0}
+                                                        onClick={() => setFreeCropOutlines((outlines) => outlines.filter((_, position) => position !== index))}>删除</button>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    </>}
+                                    <button type="button" disabled={!selectionPoints.length} className="rounded border px-2 py-1 disabled:opacity-40" onClick={() => setSelectionPoints((previous) => previous.slice(0, -1))}>撤回选点</button>
+                                </div>
+                            ) : <p className="mt-2 text-center text-xs text-gray-400 dark:text-gray-500">
                                 拖动选区可移动，拖四角圆点可缩放裁切框。
-                            </p>
+                            </p>}
                         </div>
 
-                        <div className="grid grid-cols-2 gap-2 mb-3 text-sm">
+                        {!drawingPolygon && <div className="grid grid-cols-2 gap-2 mb-3 text-sm">
                             <label className="flex flex-col gap-1 text-gray-600">
                                 X
                                 <input
@@ -656,7 +1455,7 @@ export function ContextToolbar({
                                     min={1}
                                     max={Math.max(1, safeWidth - cropX)}
                                     value={cropWidth}
-                                    onChange={(e) => setCropWidth(Math.min(Math.max(1, Number(e.target.value) || 1), Math.max(1, safeWidth - cropX)))}
+                                    onChange={(e) => changeCropDimension(Math.max(1, Math.round(Number(e.target.value) || 1)), 'width')}
                                     className="border border-gray-200 rounded-lg px-2 py-1.5 outline-none focus:border-black"
                                 />
                             </label>
@@ -667,24 +1466,24 @@ export function ContextToolbar({
                                     min={1}
                                     max={Math.max(1, safeHeight - cropY)}
                                     value={cropHeight}
-                                    onChange={(e) => setCropHeight(Math.min(Math.max(1, Number(e.target.value) || 1), Math.max(1, safeHeight - cropY)))}
+                                    onChange={(e) => changeCropDimension(Math.max(1, Math.round(Number(e.target.value) || 1)), 'height')}
                                     className="border border-gray-200 rounded-lg px-2 py-1.5 outline-none focus:border-black"
                                 />
                             </label>
-                        </div>
+                        </div>}
 
                         <button
                             onClick={handleCropConfirm}
-                            disabled={isCropping}
+                            disabled={isCropping || (drawingPolygon && selectionPoints.length < 3 && (editingCropOutline !== null || !freeCropOutlines.length || selectionPoints.length > 0))}
                             className="w-full px-3 py-2 text-sm bg-black text-white rounded-lg hover:bg-gray-900 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                         >
-                            {isCropping ? '裁切处理中...' : '应用裁切'}
+                            {isCropping ? '裁切处理中...' : cropTarget === 'inpaint' ? '创建局部重绘节点' : cropTarget === 'free' ? '输出透明 PNG' : '应用裁切'}
                         </button>
                     </div>
                 )}
 
                 {showUpscalePanel && (
-                    <div className="absolute top-full left-1/2 -translate-x-1/2 mt-2 w-56 bg-white rounded-xl shadow-xl border border-gray-200 p-3 z-50">
+                    <div className={`${panelPosition} w-56 rounded-xl border border-gray-200 bg-white p-3 shadow-xl`} style={panelStyle}>
                         <div className="flex items-center justify-between mb-3">
                             <span className="text-sm font-semibold text-gray-800 flex items-center gap-1.5">
                                 <UpscaleIcon className="w-4 h-4 text-gray-700" />
@@ -719,7 +1518,7 @@ export function ContextToolbar({
 
                         <button
                             onClick={() => handleUpscaleConfirm()}
-                            disabled={isUpscaling}
+                            disabled={isUpscaling || imageToolBusy}
                             className="w-full px-3 py-2 text-sm bg-black text-white rounded-lg hover:bg-gray-900 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                         >
                             {isUpscaling ? '超分处理中...' : `开始 ${selectedUpscale}x 超分 · ${getUpscaleCreditCost(selectedUpscale)} 积分`}
@@ -800,7 +1599,7 @@ export function ContextToolbar({
                 */}
 
                 {showEditPanel && (
-                    <div className="absolute top-full left-1/2 z-50 mt-2 w-80 -translate-x-1/2 rounded-xl border border-gray-200 bg-white p-3 shadow-xl dark:border-white/10 dark:bg-gray-950/96 dark:shadow-[0_24px_60px_rgba(0,0,0,0.4)]">
+                    <div className={`${panelPosition} w-80 rounded-xl border border-gray-200 bg-white p-3 shadow-xl dark:border-white/10 dark:bg-gray-950/96 dark:shadow-[0_24px_60px_rgba(0,0,0,0.4)]`} style={panelStyle}>
                         <div className="flex items-center justify-between mb-2">
                             <span className="text-sm font-semibold text-gray-800 flex items-center gap-1.5">
                                 <Sparkles size={14} className="text-purple-500" />

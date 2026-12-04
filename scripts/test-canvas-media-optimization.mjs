@@ -48,7 +48,7 @@ try {
     'utf8',
   );
   assert.match(canvasAreaSource, /const isLowDetail = scale < 0\.75/);
-  assert.match(canvasAreaSource, /!isLowDetail && getNodePorts\(el\)\.map/);
+  assert.match(canvasAreaSource, /!isLowDetail && getNodePortLayout\(el\)\.map/);
   assert.match(canvasAreaSource, /activeVideoId === el\.id/);
   assert.match(canvasMediaSource, /if \(active\) \{[\s\S]*?<video/);
   assert.match(canvasMediaSource, /posterUrl \? \([\s\S]*?<img/);

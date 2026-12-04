@@ -22,23 +22,18 @@ export class UpscaleUpstreamResponseError extends Error {
   }
 }
 
-async function fetchAsDataUrl(url: string, signal?: AbortSignal) {
-  const response = await fetch(url, { signal });
-  if (!response.ok) {
-    throw new UpscaleUpstreamResponseError(`Failed to fetch source image: ${response.status}`);
-  }
-
-  const contentType = response.headers.get('content-type') || 'image/png';
-  const arrayBuffer = await response.arrayBuffer();
-  const base64 = Buffer.from(arrayBuffer).toString('base64');
-  return `data:${contentType};base64,${base64}`;
+export function isRunningHubUpscaleConfigured() {
+  return process.env.UPSCALE_PROVIDER === 'runninghub' && [
+    'RUNNINGHUB_API_KEY', 'RUNNINGHUB_UPSCALE_WEBAPP_ID',
+    'RUNNINGHUB_UPSCALE_INPUT_NODE_ID', 'RUNNINGHUB_UPSCALE_SCALE_NODE_ID',
+  ].every((name) => Boolean(process.env[name]?.trim()));
 }
 
 async function submitUpscaleTaskWithRunningHub(
-  source: string,
+  source: string | File,
   scale: number,
   signal?: AbortSignal,
-  onSubmissionStart?: () => void,
+  onSubmissionStart?: () => void | Promise<void>,
 ): Promise<UpscaleTaskSubmissionResult> {
   const apiKey = process.env.RUNNINGHUB_API_KEY;
   const webappId = process.env.RUNNINGHUB_UPSCALE_WEBAPP_ID;
@@ -53,7 +48,7 @@ async function submitUpscaleTaskWithRunningHub(
   if (!inputNodeId) throw new Error('RUNNINGHUB_UPSCALE_INPUT_NODE_ID is not configured');
   if (!scaleNodeId) throw new Error('RUNNINGHUB_UPSCALE_SCALE_NODE_ID is not configured');
 
-  const file = await sourceToFile(source, 'upscale-input.png', signal);
+  const file = typeof source === 'string' ? await sourceToFile(source, 'upscale-input.png', signal) : source;
   const uploaded = await uploadFileToRunningHub(apiKey, file, signal);
 
   if (!uploaded.fileName) {
@@ -61,7 +56,8 @@ async function submitUpscaleTaskWithRunningHub(
   }
 
   signal?.throwIfAborted();
-  onSubmissionStart?.();
+  await onSubmissionStart?.();
+  signal?.throwIfAborted();
   const submitResult = await submitRunningHubTask(
     apiKey,
     webappId,
@@ -134,21 +130,14 @@ export async function queryUpscaleTask(taskId: string, signal?: AbortSignal): Pr
 }
 
 export async function submitUpscaleTask(
-  source: string,
+  source: string | File,
   scale: number,
   signal?: AbortSignal,
-  onSubmissionStart?: () => void,
+  onSubmissionStart?: () => void | Promise<void>,
 ): Promise<UpscaleTaskSubmissionResult | UpscaleResult> {
-  const provider = process.env.UPSCALE_PROVIDER || 'stub';
-
-  if (provider === 'stub') {
-    const imageData = source.startsWith('data:') ? source : await fetchAsDataUrl(source, signal);
-    return { imageData };
-  }
-
-  if (provider === 'runninghub') {
+  if (isRunningHubUpscaleConfigured()) {
     return submitUpscaleTaskWithRunningHub(source, scale, signal, onSubmissionStart);
   }
 
-  throw new Error(`UPSCALE_PROVIDER \"${provider}\" is not implemented yet`);
+  throw new Error('高清放大渠道未配置或暂不可用');
 }

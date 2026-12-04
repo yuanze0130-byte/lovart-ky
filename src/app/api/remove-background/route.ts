@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { removeBackground } from '@/lib/remove-background';
+import { removeBackground, isRunningHubRemoveBackgroundConfigured } from '@/lib/remove-background';
 import { isNotAuthenticatedError, requireUser } from '@/lib/require-user';
 import { CREDIT_COSTS } from '@/lib/credits';
 import { randomUUID } from 'node:crypto';
@@ -17,6 +17,9 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Image is required' }, { status: 400 });
     }
 
+    if (!isRunningHubRemoveBackgroundConfigured()) {
+      return NextResponse.json({ error: '去背景渠道暂不可用，本次未扣费', code: 'REMOVE_BACKGROUND_UNAVAILABLE', billingState: 'not_charged', outcome: 'failed' }, { status: 503 });
+    }
     const requestId = randomUUID();
     const { result, billing } = await runMeteredAiOperation({
       requestId,

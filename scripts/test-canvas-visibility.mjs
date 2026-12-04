@@ -1,0 +1,17 @@
+import fs from 'node:fs';
+import vm from 'node:vm';
+import assert from 'node:assert/strict';
+import ts from 'typescript';
+const exports = {};
+vm.runInNewContext(ts.transpileModule(fs.readFileSync('src/lib/canvas-visibility.ts','utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS}}).outputText,{exports});
+const {canvasViewport,intersectsCanvasViewport}=exports;
+const bounds=canvasViewport({x:0,y:0},1,1000,800);
+assert.equal(intersectsCanvasViewport({x:990,y:10,width:100,height:100},bounds),true);
+assert.equal(intersectsCanvasViewport({x:1000,y:10,width:100,height:100},bounds),false);
+assert.equal(intersectsCanvasViewport({x:-101,y:0,width:100,height:100},bounds),false);
+const panned=canvasViewport({x:-1000,y:0},2,1000,800);
+assert.equal(intersectsCanvasViewport({x:700,y:10,width:100,height:100},panned),true);
+assert.equal(intersectsCanvasViewport({x:1100,y:10,width:100,height:100},panned),false);
+assert.equal(canvasViewport({x:0,y:0},0,1000,800),null);
+assert.equal(intersectsCanvasViewport({x:1100,y:10,width:100,height:100},canvasViewport({x:0,y:0},1,1000,800,500)),true);
+console.log('Canvas visibility: boundary, pan/zoom, invalid viewport and overscan separation passed.');

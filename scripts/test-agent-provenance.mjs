@@ -1,0 +1,14 @@
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import ts from 'typescript';
+const code=ts.transpileModule(fs.readFileSync('src/lib/agent/draft-provenance.ts','utf8'),{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;
+const {agentDraftMetadata,agentDraftHistory,workflowHistoryItems}=await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+const draft={id:'node',recoveryRequestId:'request',type:'image',content:'/image',prompt:'actual prompt',modelId:'gpt-image-2',resolution:'1K',agentBatchId:'workflow',workflowStepId:'edit',sourceImageId:'second-image',x:0,y:0,width:100,height:100};
+const metadata=agentDraftMetadata(draft);assert.equal(metadata.modelVariant,'gpt-image-2');assert.equal(metadata.sourceElementId,'second-image');
+assert(!Object.hasOwn(agentDraftMetadata({...draft,modelId:undefined}),'modelVariant'));
+const saved=agentDraftHistory(draft,{ownerId:'owner',projectId:'project',projectTitle:'Product'});
+assert.equal(saved.id,'request');assert.equal(saved.origin.nodeId,'node');assert.equal(saved.origin.sourceNodeId,'second-image');assert.equal(saved.prompt,'actual prompt');
+const record={updatedAt:1000,workflow:{id:'workflow',owner:'owner',projectId:'project',steps:[{id:'analysis',input:'analysis',output:[{kind:'text',text:'private text'}]},{id:'edit',input:'fallback',output:[{id:'result',kind:'image',url:'/result',ordinal:1,prompt:'assembled prompt',sourceImageId:'second-image'}]}]},imagePlan:{modelId:'gpt-image-2',resolution:'1K'}};
+const items=workflowHistoryItems(record);assert.equal(items.length,1);assert.equal(items[0].prompt,'assembled prompt');assert.equal(items[0].origin.projectId,'project');assert.equal(items[0].metadata.workflowStepId,'edit');assert.equal(items[0].origin.sourceNodeId,'second-image');
+assert.equal(record.workflow.steps[1].output[0].prompt,'assembled prompt');
+console.log('PASS Agent actual prompt/model/step provenance, stable request identity, source image and workflow-history extraction without text leakage.');

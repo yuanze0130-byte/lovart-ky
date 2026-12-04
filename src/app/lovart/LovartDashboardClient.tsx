@@ -489,6 +489,10 @@ export default function LovartDashboard() {
                         </div>
                     </div>
                 </div>
+                <footer className="flex shrink-0 flex-wrap items-center justify-center gap-x-2 gap-y-1 border-t border-gray-100 bg-white px-4 py-3 text-center text-xs text-gray-500">
+                    <a href="https://beian.miit.gov.cn/#/Integrated/index" target="_blank" rel="noopener noreferrer" className="hover:text-gray-700">沪ICP备2023016881号-2</a>
+                    <a href="https://beian.mps.gov.cn/#/query/webSearch" target="_blank" rel="noopener noreferrer" className="hover:text-gray-700">京公网安备31011302007362号</a>
+                </footer>
             </main>
             <LoginModal open={showLoginModal} onClose={() => setShowLoginModal(false)} />
         </div>

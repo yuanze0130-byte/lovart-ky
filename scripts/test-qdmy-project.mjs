@@ -31,6 +31,17 @@ fs.writeFileSync(outputPath, compiled.outputText.replace(/from ['"]@\/lib\/node-
 
 try {
   const { exportQdmyProject, importQdmyProject, mergeQdmyElements } = await import(`${pathToFileURL(outputPath).href}?t=${Date.now()}`);
+  assert.throws(() => importQdmyProject({}), /格式无效/);
+  assert.throws(() => importQdmyProject({nodes:[{id:'same'},{id:'same'}]}), /重复编号/);
+  for (const count of [100, 300, 500]) {
+    const nodes = Array.from({length:count}, (_,i) => ({id:`node-${i}`,type:'image',x:(i%20)*360,y:Math.floor(i/20)*300,width:320,height:240,content:`https://example.invalid/fixture-${i}.png`}));
+    const edges = nodes.slice(1).map((node,i)=>({id:`edge-${i}`,type:'connector',x:0,y:0,connectorFrom:nodes[i].id,connectorTo:node.id}));
+    const restored = importQdmyProject(exportQdmyProject({title:`fixture-${count}`,elements:[...nodes,...edges]}));
+    assert.equal(restored.elements.filter(e=>e.type==='image').length,count);
+    assert.equal(restored.elements.filter(e=>e.type==='connector').length,count-1);
+    assert.equal(new Set(restored.elements.filter(e=>e.type==='image').map(e=>e.content)).size,count);
+    assert.deepEqual(restored.elements.filter(e=>e.type==='connector').map(e=>[e.connectorFrom,e.connectorTo]),edges.map(e=>[e.connectorFrom,e.connectorTo]));
+  }
   const desktopProject = {
     appName: 'tuai',
     version: '3.4.4',

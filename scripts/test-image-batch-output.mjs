@@ -1,0 +1,16 @@
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import ts from 'typescript';
+const code=ts.transpileModule(fs.readFileSync('src/lib/image-batch-output.ts','utf8'),{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;
+const {writeImageBatchOutputs}=await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+const table={id:'table',type:'table-editor',x:0,y:0,tableColumns:['提示词','输出'],tableRows:[['A',''],['','keep'],['C','']]};
+const batch={generatorId:'table',promptColumn:0,outputColumn:1,rows:[{id:'a',sourceRowIndex:0,prompt:'A',status:'succeeded',result:'/a',outputBaseline:''},{id:'c',sourceRowIndex:2,prompt:'C',status:'succeeded',result:'/c',outputBaseline:''}]};
+const result=writeImageBatchOutputs([table],batch);
+assert.equal(result[0].tableRows[0][1],'/a');assert.equal(result[0].tableRows[1][1],'keep');assert.equal(result[0].tableRows[2][1],'/c');assert.equal(table.tableRows[0][1],'');
+assert.deepEqual(writeImageBatchOutputs(result,batch),result);
+const moved=structuredClone(table);moved.tableRows.reverse();assert.throws(()=>writeImageBatchOutputs([moved],batch),/来源行/);
+const changed=structuredClone(table);changed.tableRows[2][1]='manual edit';assert.throws(()=>writeImageBatchOutputs([changed],batch),/未覆盖/);assert.equal(changed.tableRows[0][1],'');
+assert.throws(()=>writeImageBatchOutputs([table],{...batch,outputColumn:0}),/输出列/);
+assert.throws(()=>writeImageBatchOutputs([table],{...batch,tableColumns:['输出','提示词']}),/表格列/);
+assert.throws(()=>writeImageBatchOutputs([table],{...batch,rows:batch.rows.map(row=>({...row,status:'unknown'}))}),/没有/);
+console.log('PASS batch output row identity, skipped blank rows, immutable inputs, repeat-write safety, changed-source/output rejection and no unknown writes.');

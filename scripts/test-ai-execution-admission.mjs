@@ -1,0 +1,15 @@
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import ts from 'typescript';
+const js=ts.transpileModule(await readFile('src/lib/ai-execution-admission.ts','utf8'),{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;
+const {waitForAiAdmission}=await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+let time=0, calls=0;
+await waitForAiAdmission({acquire:async()=>++calls<4?'user_busy':'acquired',now:()=>time,wait:async()=>{time+=1000;}});
+assert.equal(calls,4);
+await assert.rejects(waitForAiAdmission({acquire:async()=>'duplicate'}),e=>e.reason==='duplicate');
+await assert.rejects(waitForAiAdmission({acquire:async()=>{throw Error('database unavailable');}}),e=>e.reason==='unavailable');
+await assert.rejects(waitForAiAdmission({acquire:async()=>'unexpected'}),e=>e.reason==='unavailable');
+await assert.rejects(waitForAiAdmission({acquire:async()=>'global_busy',now:()=>time,wait:async()=>{time+=1000;},timeoutMs:2000}),e=>e.reason==='timeout');
+const controller=new AbortController();controller.abort();
+await assert.rejects(waitForAiAdmission({acquire:async()=>{throw Error('must not acquire');},signal:controller.signal}),e=>e.reason==='cancelled');
+console.log('PASS admission waiting, duplicate exclusion, fail-closed database errors, timeout and cancellation');

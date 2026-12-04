@@ -53,7 +53,7 @@ try {
   const models = await import(`${pathToFileURL(outputPath).href}?v=${Date.now()}`);
   assert.equal(models.IMAGE_MODEL_OPTIONS.length, 12);
   assert.equal(new Set(models.IMAGE_MODEL_OPTIONS.map((model) => model.id)).size, 12);
-  assert.equal(new Set(models.IMAGE_MODEL_OPTIONS.map((model) => model.proxyModel)).size, 12);
+  assert.equal(new Set(models.IMAGE_MODEL_OPTIONS.map((model) => model.proxyModel)).size, 11);
   assert.equal(models.normalizeImageModelId('standard'), 'nano-banana-2');
   assert.equal(models.normalizeImageModelId('pro'), 'nano-banana-pro');
   assert.equal(models.getImageModelDefinition('gpt-image-2-official').transport, 'official-image-task');
@@ -105,7 +105,8 @@ try {
   assert.equal(routing.resolveImageUpstreamModel({ modelId: 'nano-banana-2', resolution: '1K' }), 'nano-banana-2');
   assert.equal(routing.resolveImageUpstreamModel({ modelId: 'nano-banana-2', resolution: '2K' }), 'nano-banana-2-2k');
   assert.equal(routing.resolveImageUpstreamModel({ modelId: 'nano-banana-2', resolution: '4K' }), 'nano-banana-2-4k');
-  assert.equal(routing.resolveImageUpstreamModel({ modelId: 'gpt-image-2', resolution: '1K' }), 'gpt-image-2-all');
+  assert.equal(routing.resolveImageUpstreamModel({ modelId: 'gpt-image-2', resolution: '1K' }), 'gpt-image-2');
+  assert.equal(models.getImageModelDefinition('gpt-image-2').transport, 'official-image-task');
   assert.equal(routing.resolveImageUpstreamModel({ modelId: 'gpt-image-2.5-flare', resolution: '2K' }), 'gpt-image-2.5-flare');
   assert.equal(routing.resolveImageUpstreamModel({ modelId: 'gpt-image-2.5-flare', resolution: '4K' }), 'gpt-image-2.5-flare');
   assert.equal(routing.resolveImageUpstreamModel({ modelId: 'gpt-image-2.5-sunburst', resolution: '2K' }), 'gpt-image-2.5-sunburst');

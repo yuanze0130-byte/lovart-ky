@@ -11,7 +11,12 @@ import { writeImageBatchOutputs } from '@/lib/image-batch-output';
 import { agentDraftMetadata, agentDraftHistory } from '@/lib/agent/draft-provenance';
 import { isImageModelId } from '@/lib/image-models';
 import { CanvasImageVersions } from '@/components/lovart/CanvasImageVersions';
-import { containsImageResult, groupNewImageEdits, isDisplayedImageResult, replaceImageWithVersion, selectImageVersion, uniqueImageForContent } from '@/lib/image-versions';
+import { containsImageResult, displayedImageVersionId, groupNewImageEdits, isDisplayedImageResult, replaceImageWithVersion, resolveImageReference, selectImageVersion, uniqueImageForContent } from '@/lib/image-versions';
+import type { ImageTextEdit } from '@/components/lovart/ImageTextEditor';
+import type { ImageMove } from '@/components/lovart/ImageMoveEditor';
+import type { ImageExpansion } from '@/components/lovart/ImageExpansionEditor';
+import { backgroundFillPrompt } from '@/lib/image-background-fill';
+import type { ExpectedGenerationPrice } from '@/lib/generation-contract';
 import { AgentPlanProgress } from '@/components/lovart/AgentPlanProgress';
 import { AgentPlanEditor } from '@/components/lovart/AgentPlanEditor';
 import { excludeAgentReferences } from '@/lib/agent/context-controls';
@@ -42,7 +47,7 @@ import { useProjectPersistence } from '@/hooks/useProjectPersistence';
 import { useCanvasElements } from '@/hooks/useCanvasElements';
 import { useCanvasMediaOptimization } from '@/hooks/useCanvasMediaOptimization';
 import { useProjectAssets, type ProjectAsset, type StoryboardItem, type StoryboardAspectRatio, type StoryboardLayoutMode, type StoryboardVideoSize, inferStoryboardAspectRatio, normalizeStoryboardItems, getStoryboardAspectMeta, inferStoryboardAspectRatioFromVideoSize, getStoryboardRenderProfile, formatStoryboardMeta, getStoryboardBoardMode, getStoryboardSequenceHint, getStoryboardFrameDeltaLabel, summarizeProductionBoard } from '@/hooks/useProjectAssets';
-import { useCanvasGeneration, requestImageGeneration, type Resolution, type AspectRatio } from '@/hooks/useCanvasGeneration';
+import { useCanvasGeneration, requestImageGeneration, ImageGenerationRequestError, type Resolution, type AspectRatio } from '@/hooks/useCanvasGeneration';
 import { getImageDimensions, getSmartDisplaySize } from '@/lib/imageSizing';
 import { useCanvasImageActions } from '@/hooks/useCanvasImageActions';
 import { useObjectAnnotation } from '@/hooks/useObjectAnnotation';
@@ -69,7 +74,7 @@ import type { PromptLibraryItem } from '@/lib/prompt-library';
 import { alignCanvasElements, type NodeAlignmentAction } from '@/lib/node-alignment';
 import type { ExtractedVideoFrame } from '@/lib/video-frame-extraction';
 import { addGenerationHistoryItem, type GenerationHistoryItem } from '@/lib/generation-history';
-import { importRemoteCanvasVideo } from '@/lib/canvas-asset-upload';
+import { importRemoteCanvasAsset, importRemoteCanvasVideo } from '@/lib/canvas-asset-upload';
 import { isFeatureEnabled } from '@/lib/feature-flags';
 import { persistProjectThumbnail } from '@/lib/project-thumbnail';
 import {
@@ -280,6 +285,9 @@ function LovartCanvasContent() {
         onProjectLoaded: handleProjectLoaded,
         onAssetsPersisted: handleAssetsPersisted,
     });
+    const imageEditScopeKey = `${user?.id || ''}:${currentProjectId || ''}`;
+    const imageEditScope = useRef(imageEditScopeKey);
+    imageEditScope.current = imageEditScopeKey;
 
     useEffect(() => () => {
         if (currentProjectId) runQueuedImageRequest.cancelProject(currentProjectId);
@@ -634,7 +642,8 @@ function LovartCanvasContent() {
         onTaskUpdate: recordTask,
     });
 
-    const { handleRemoveBackground, handleUpscale, handleCrop } = useCanvasImageActions({
+    const { handleRemoveBackground, handleDecomposeImageLayers, handleUpscale, handleCrop, handleExportImageLayer, handleSplitImageGrid, handleFreeCrop, handleReplaceImage, handleSaveImageLayerProject, handleCreateImageArtboard } = useCanvasImageActions({
+        projectId: currentProjectId,
         setElements,
         setSelectedIds,
     });
@@ -979,10 +988,57 @@ function LovartCanvasContent() {
 
     const handleInpaintGenerate = useCallback(async (
         element: CanvasElement,
-        input: { image: string; mask: string; prompt: string },
+        input: { image: string; mask: string; prompt: string; expectedPrice?: ExpectedGenerationPrice },
     ) => {
+        const scopeKey = `${user?.id || ''}:${currentProjectId || ''}`;
+        const isCurrent = () => imageEditScope.current === scopeKey;
+        const checkScope = () => {
+            if (!isCurrent()) throw new ImageGenerationRequestError('项目已切换，本次未提交编辑任务或扣费', 'IMAGE_NOT_SUBMITTED', 'not_charged', 'failed');
+        };
+        checkScope();
+        const backgroundSource = element.inpaintBackgroundFill
+            ? elements.find((item) => item.type === 'connector' && item.connectorTo === element.id
+                && item.connectorTargetPort === 'image-in' && item.connectorFromVersionId
+                && resolveImageReference(elements, item.connectorFrom, item.connectorFromVersionId)?.content === input.image)
+            : undefined;
+        const action = element.inpaintOutpaint ? 'expand' : element.inpaintMove ? 'move' : element.inpaintText ? 'text' : element.inpaintErase ? 'erase' : element.inpaintEdit ? 'inpaint' : undefined;
         setIsGenerating(true);
         try {
+            if (element.inpaintBackgroundFill) {
+                if (!backgroundSource?.connectorFrom || !backgroundSource.connectorFromVersionId || !currentProjectId || !input.expectedPrice) {
+                    throw new Error('请保存项目，再从原图图层打开背景补全');
+                }
+                const [source, mask] = await Promise.all([
+                    importRemoteCanvasAsset(input.image, 'image'), importRemoteCanvasAsset(input.mask, 'image'),
+                ]);
+                const requestId = uuidv4();
+                checkScope();
+                try {
+                    await requestImageGeneration({
+                        beforeDispatch: () => {
+                            checkScope();
+                            setElements((previous) => !isCurrent() || previous.some((node) => containsImageResult(node, requestId)) ? previous
+                                : previous.map((node) => node.id === element.id ? { ...node, inpaintRequestId: requestId } : node));
+                        },
+                        requestId, projectId: currentProjectId, generatorId: element.id,
+                        modelVariant: 'nano-banana-pro', resolution: '1K', aspectRatio: element.inpaintOutpaint ? element.requestedAspectRatio ?? 'auto' : 'auto',
+                        prompt: backgroundFillPrompt([element.inpaintMove || element.inpaintText, input.prompt].filter(Boolean).join('\n'), action), referenceImages: [input.image, input.mask],
+                        expectedPrice: input.expectedPrice,
+                        backgroundFill: {
+                            source: new URL(source, window.location.origin).pathname,
+                            mask: new URL(mask, window.location.origin).pathname,
+                            sourceNodeId: backgroundSource.connectorFrom, sourceVersionId: backgroundSource.connectorFromVersionId, action,
+                        },
+                    });
+                } catch (error) {
+                    if (error instanceof ImageGenerationRequestError && error.outcome === 'failed') {
+                        setElements(previous => !isCurrent() ? previous : previous.map(node => node.id === element.id && node.inpaintRequestId === requestId
+                            ? { ...node, inpaintRequestId: undefined } : node));
+                    }
+                    throw error;
+                }
+                return;
+            }
             const response = await authedFetch('/api/inpaint-image', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -995,21 +1051,23 @@ function LovartCanvasContent() {
             if (!response.ok) throw new Error(data.details || data.error || '局部重绘失败');
             if (typeof data.imageData !== 'string' || !data.imageData) throw new Error('局部重绘未返回图片');
 
-            const dimensions = await getImageDimensions(data.imageData);
+            const completedImage = data.imageData;
+            const dimensions = await getImageDimensions(completedImage);
+            if (!isCurrent()) return;
             const displaySize = getSmartDisplaySize(dimensions);
             const resultId = uuidv4();
             const connectorId = uuidv4();
             const resultElement: CanvasElement = {
                 id: resultId,
                 type: 'image',
-                sourceImageId:uniqueImageForContent(elements,input.image)?.id,
+                sourceImageId: uniqueImageForContent(elements,input.image)?.id,
                 x: element.x + (element.width || 440) + 96,
                 y: element.y,
                 width: displaySize.width,
                 height: displaySize.height,
                 originalWidth: displaySize.originalWidth,
                 originalHeight: displaySize.originalHeight,
-                content: data.imageData,
+                content: completedImage,
                 prompt: input.prompt,
                 generationMetadata: {
                     sourcePrompt: input.prompt,
@@ -1041,7 +1099,7 @@ function LovartCanvasContent() {
  origin: {ownerId:user?.id,projectId:currentProjectId || undefined,projectTitle:title},
                 id: resultId,
                 kind: 'image',
-                content: data.imageData,
+                content: completedImage,
                 prompt: input.prompt,
                 model: typeof data.model === 'string' ? data.model : element.imageModelId,
                 createdAt: new Date().toISOString(),
@@ -1049,16 +1107,16 @@ function LovartCanvasContent() {
                 height: displaySize.originalHeight,
                 metadata: resultElement.generationMetadata,
             });
-            setElements((previous) => groupNewImageEdits(previous,[
+            setElements((previous) => !isCurrent() ? previous : groupNewImageEdits(previous,[
                 ...previous.map((item) => item.id === element.id ? { ...item, prompt: input.prompt } : item),
                 connector,
                 resultElement,
             ]));
             setSelectedIds([resultId]);
         } catch (error) {
-            alert(error instanceof Error ? error.message : '局部重绘失败');
+            if (isCurrent()) throw error;
         } finally {
-            setIsGenerating(false);
+            if (isCurrent()) setIsGenerating(false);
         }
     }, [setElements, setSelectedIds, currentProjectId, title, user?.id, elements]);
 
@@ -1252,6 +1310,7 @@ function LovartCanvasContent() {
             width: element.width || generatorElement.width,
             height: element.height || generatorElement.height,
             referenceImageId: element.id,
+            referenceImageVersionId: displayedImageVersionId(element),
             initialEditMode: mode,
             initialPrompt: prompt || element.prompt || '',
         };
@@ -2301,6 +2360,59 @@ function LovartCanvasContent() {
         });
     }, [beginOperation, setElements, setSelectedIds, currentProjectId, title, user?.id]);
 
+    const handleCreateInpaintSelection = useCallback((source: CanvasElement, mask: string, backgroundFill = false, edit?: ImageExpansion | ImageMove | ImageTextEdit | { kind: 'erase' }) => {
+        if (source.type !== 'image' || !source.content) return;
+        const expansion = edit && 'image' in edit ? edit : undefined;
+        const move = edit && 'kind' in edit && edit.kind === 'move' ? edit : undefined;
+        const textEdit = edit && 'kind' in edit && edit.kind === 'text' ? edit : undefined;
+        const inputImage: CanvasElement = expansion ? {
+            id: uuidv4(), type: 'image', x: source.x + (source.width || 320) + 96, y: source.y,
+            ...getSmartDisplaySize(expansion), content: expansion.image,
+            originalWidth: expansion.width, originalHeight: expansion.height,
+            generationMetadata: { assetKind: 'image', imageActionKind: 'outpaint-input', imageActionLabel: '扩图底图', branchedFromCanvasAction: true },
+        } : source;
+        const sourcePort = getNodePorts(inputImage).find((port) => port.id === 'image-out' && port.direction === 'output');
+        const ratio = (inputImage.originalWidth || inputImage.width || 440) / (inputImage.originalHeight || inputImage.height || 360);
+        const width = Math.min(560, 440 * ratio);
+        const target = {
+            ...createInpaintElement(),
+            x: inputImage.x + (inputImage.width || 320) + 96,
+            y: inputImage.y,
+            width,
+            height: width / ratio,
+            inpaintMask: mask,
+            inpaintBackgroundFill: true,
+            inpaintEdit: !backgroundFill && !edit ? true : undefined,
+            inpaintErase: edit && 'kind' in edit && edit.kind === 'erase' ? true : undefined,
+            ...(expansion ? { inpaintOutpaint: true, requestedAspectRatio: expansion.ratio, prompt: '自然延展白色蒙版覆盖的新增区域，使构图、透视与光照衔接一致。' } : move ? { inpaintMove: move.prompt, prompt: '保持主体外观，让移动后的光照和背景自然衔接。' } : textEdit ? { inpaintText: textEdit.prompt, prompt: '保持文字与原图的排版一致。' } : backgroundFill ? { prompt: '移除白色蒙版内的主体，延续周边的背景结构、材质和光照，补全被遮挡的区域。' } : {}),
+        };
+        const targetPort = sourcePort && getPreferredCompatibleInputPort(target, sourcePort);
+        if (!sourcePort || !targetPort) return;
+        const connection: CanvasElement = {
+            id: uuidv4(),
+            type: 'connector',
+            x: 0,
+            y: 0,
+            connectorFrom: inputImage.id,
+            connectorTo: target.id,
+            connectorFromVersionId: displayedImageVersionId(inputImage),
+            connectorSourcePort: sourcePort.id,
+            connectorTargetPort: targetPort.id,
+            connectorDataKind: sourcePort.kind,
+            connectorKind: connectionKindForPorts(sourcePort, targetPort),
+            connectorStyle: 'solid',
+            color: PORT_COLORS[sourcePort.kind],
+        };
+        beginOperation();
+        const expandedNodes: CanvasElement[] = expansion ? [inputImage, {
+            id: uuidv4(), type: 'connector', x: 0, y: 0, connectorFrom: source.id, connectorTo: inputImage.id,
+            connectorFromVersionId: displayedImageVersionId(source), connectorStyle: 'dashed', color: '#94A3B8',
+        }] : [];
+        setElements((current) => [...current, ...expandedNodes, target, connection]);
+        setSelectedIds([target.id]);
+        setActiveTool('select');
+    }, [beginOperation, createInpaintElement, setActiveTool, setElements, setSelectedIds]);
+
     const imageRecovery = useImageRunRecovery(currentProjectId, !isHydrating && !isLoading && Boolean(user) && saveStatus !== 'load-error', setElements, beginOperation, user?.id);
     const recoveryMessage = imageRecovery.message;
     const videoRecoveryMessage = useVideoRunRecovery(currentProjectId, !isHydrating && !isLoading && Boolean(user) && saveStatus !== 'load-error', setElements, beginOperation, user?.id, agentLatestResult?.kind === 'video_started' ? agentLatestResult.taskId : undefined);
@@ -3328,6 +3440,7 @@ function LovartCanvasContent() {
 
             <div className="absolute inset-0">
                 <CanvasArea
+                    imageRuns={imageRecovery}
                     projectId={currentProjectId}
                     scale={scale}
                     pan={pan}
@@ -3367,8 +3480,16 @@ function LovartCanvasContent() {
                     onConnectFlow={handleConnectFlow}
                     onGeneratePanorama={handleGeneratePanorama}
                     onRemoveBackground={handleRemoveBackground}
+                    onDecomposeImageLayers={handleDecomposeImageLayers}
                     onUpscale={handleUpscale}
                     onCrop={handleCrop}
+                    onReplaceImage={handleReplaceImage}
+                    onSaveImageLayerProject={handleSaveImageLayerProject}
+                    onCreateImageArtboard={handleCreateImageArtboard}
+                    onCreateInpaintSelection={handleCreateInpaintSelection}
+                    onExportImageLayer={handleExportImageLayer}
+                    onSplitImageGrid={handleSplitImageGrid}
+                    onFreeCrop={handleFreeCrop}
                     onInpaintGenerate={handleInpaintGenerate}
                     onGlobalViewCapture={handleGlobalViewCapture}
                     onMotionTransferComplete={handleMotionTransferComplete}

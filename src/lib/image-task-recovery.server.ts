@@ -12,6 +12,9 @@ export type RecoverableImageRun = { request_id: string; status: string; meta: Js
 
 export function canReconcileImageRun(run: RecoverableImageRun, now = Date.now()) {
   const meta = run.meta && typeof run.meta === 'object' && !Array.isArray(run.meta) ? run.meta : {};
+  // Multi-output tasks require their own atomic settlement; the ordinary image
+  // path would keep only one layer and can issue an incorrect full refund.
+  if (meta.imageAction === 'layer-decomposition') return false;
   const age = now - Date.parse(run.created_at);
   return Boolean(meta.upstreamTask) && !['refunded','not_charged'].includes(String(meta.billingState)) && age >= 0 && age < 24 * 60 * 60_000
     && (run.status === 'outcome_unknown' || (run.status === 'running' && age > 15 * 60_000))

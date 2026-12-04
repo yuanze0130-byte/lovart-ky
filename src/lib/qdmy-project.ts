@@ -1,6 +1,7 @@
 import type { CanvasElement } from '@/components/lovart/CanvasArea';
 import type { Json } from '@/lib/supabase';
 import { getNodeDefaultState, getNodeTypeForQdmyImport, getQdmyExportType } from '@/lib/node-definitions';
+import { isImageLayerBounds } from '@/lib/image-layer-geometry';
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -58,6 +59,45 @@ function firstString(...values: unknown[]): string | undefined {
 
 function firstNumber(...values: unknown[]): number | undefined {
   return values.find((value): value is number => typeof value === 'number' && Number.isFinite(value));
+}
+
+
+function readImageDocument(value: unknown): Partial<CanvasElement> {
+  const document = asRecord(value);
+  const output: Partial<CanvasElement> = {};
+  const point = (value: unknown) => isRecord(value)
+    && typeof value.x === 'number' && Number.isFinite(value.x) && value.x >= 0 && value.x <= 1
+    && typeof value.y === 'number' && Number.isFinite(value.y) && value.y >= 0 && value.y <= 1;
+  const points = (value: unknown) => Array.isArray(value) && value.every(point);
+  for (const key of ['imageLayerProject', 'imageMarkers', 'imageAnnotations', 'imageVersions', 'activeImageVersionId', 'generationMetadata'] as const) {
+    if (!Object.hasOwn(document, key)) continue;
+    const data = document[key];
+    if (data === undefined || data === null) continue;
+    if (key === 'activeImageVersionId') {
+      if (typeof data !== 'string') throw new Error('图片版本编号格式无效');
+    } else if (key === 'generationMetadata') {
+      if (!isRecord(data)) throw new Error('图片来源信息格式无效');
+    } else if (key === 'imageLayerProject') {
+      if (!isRecord(data) || data.version !== 1 || !Array.isArray(data.layers)
+        || data.layers.some(layer => !isRecord(layer) || typeof layer.id !== 'string' || typeof layer.name !== 'string'
+          || !points(layer.outline) || !Array.isArray(layer.strokes)
+          || layer.strokes.some(stroke => !isRecord(stroke) || !points(stroke.points)
+            || typeof stroke.width !== 'number' || !Number.isFinite(stroke.width) || stroke.width <= 0)
+          || (layer.bounds !== undefined && !isImageLayerBounds(layer.bounds))
+          || !['x', 'y', 'opacity'].every(field => typeof layer[field] === 'number' && Number.isFinite(layer[field])))) {
+        throw new Error('图层工程格式无效');
+      }
+    } else if (!Array.isArray(data) || data.some(item => !isRecord(item))) {
+      throw new Error('图片编辑记录格式无效');
+    }
+    if (key === 'imageMarkers' && (data as UnknownRecord[]).some(marker => !point(marker)
+      || typeof marker.id !== 'string' || typeof marker.label !== 'string')) throw new Error('图片标记格式无效');
+    if (key === 'imageAnnotations' && (data as UnknownRecord[]).some(annotation => !points(annotation.points)
+      || !['pen', 'rectangle', 'text', 'eraser'].includes(String(annotation.tool))
+      || typeof annotation.color !== 'string' || typeof annotation.text !== 'string')) throw new Error('图片标注格式无效');
+    output[key] = asJson(data) as never;
+  }
+  return output;
 }
 
 function resolveRoot(input: unknown): UnknownRecord {
@@ -184,6 +224,7 @@ function nodeToElement(rawNode: unknown, groupId?: string): CanvasElement | null
   const element: CanvasElement = {
     id,
     type,
+    ...(type === 'image' ? readImageDocument(settings.doodleverseImageDocument) : {}),
     x: position.x,
     y: position.y,
     width: position.width ?? defaultState.width,
@@ -240,6 +281,12 @@ function nodeToElement(rawNode: unknown, groupId?: string): CanvasElement | null
     inpaintBrushSize: type === 'inpaint' ? inpaintBrushSize : undefined,
     inpaintFeather: type === 'inpaint' ? inpaintFeather : undefined,
     inpaintMask: type === 'inpaint' ? inpaintMask : undefined,
+    inpaintBackgroundFill: type === 'inpaint' && settings.inpaintBackgroundFill === true ? true : undefined,
+    inpaintOutpaint: type === 'inpaint' && settings.inpaintOutpaint === true ? true : undefined,
+    inpaintErase: type === 'inpaint' && settings.inpaintErase === true ? true : undefined,
+    inpaintEdit: type === 'inpaint' && settings.inpaintEdit === true ? true : undefined,
+    inpaintMove: type === 'inpaint' ? firstString(settings.inpaintMove) : undefined,
+    inpaintText: type === 'inpaint' ? firstString(settings.inpaintText) : undefined,
     globalViewZoom: type === 'global-view' ? globalViewZoom : undefined,
     globalViewOffsetX: type === 'global-view' ? globalViewOffsetX : undefined,
     globalViewOffsetY: type === 'global-view' ? globalViewOffsetY : undefined,
@@ -380,6 +427,14 @@ export function exportQdmyProject(input: QdmyExportInput) {
       groupId: element.groupId,
       settings: {
         ...settings,
+        ...(element.type === 'image' ? { doodleverseImageDocument: {
+          imageLayerProject: element.imageLayerProject,
+          imageMarkers: element.imageMarkers,
+          imageAnnotations: element.imageAnnotations,
+          imageVersions: element.imageVersions,
+          activeImageVersionId: element.activeImageVersionId,
+          generationMetadata: element.generationMetadata,
+        } } : {}),
         aiModel: element.aiModel,
         aiInstruction: element.aiInstruction,
         aiTextOutputFormat: element.aiTextOutputFormat,
@@ -418,6 +473,12 @@ export function exportQdmyProject(input: QdmyExportInput) {
         inpaintBrushSize: element.inpaintBrushSize,
         inpaintFeather: element.inpaintFeather,
         inpaintMask: element.inpaintMask,
+        inpaintBackgroundFill: element.inpaintBackgroundFill,
+        inpaintOutpaint: element.inpaintOutpaint,
+        inpaintErase: element.inpaintErase,
+        inpaintEdit: element.inpaintEdit,
+        inpaintMove: element.inpaintMove,
+        inpaintText: element.inpaintText,
         globalViewZoom: element.globalViewZoom,
         globalViewOffsetX: element.globalViewOffsetX,
         globalViewOffsetY: element.globalViewOffsetY,
@@ -519,6 +580,12 @@ export function mergeQdmyElements(
     }
   }
 
+  function remapVersion(sourceId: string | undefined, versionId: string | undefined) {
+    if (!versionId) return versionId;
+    const source = incoming.find(element => element.id === sourceId);
+    return source && !Array.isArray(source.imageVersions) && versionId === source.id
+      ? idMap.get(source.id) || versionId : versionId;
+  }
   const imported = incoming.map((element) => ({
     ...element,
     id: idMap.get(element.id)!,
@@ -526,8 +593,20 @@ export function mergeQdmyElements(
     y: element.type === 'connector' ? element.y : element.y + offset.y,
     groupId: element.groupId ? groupMap.get(element.groupId) : undefined,
     referenceImageId: element.referenceImageId ? idMap.get(element.referenceImageId) || element.referenceImageId : undefined,
+    referenceImageVersionId: remapVersion(element.referenceImageId, element.referenceImageVersionId),
+    generationMetadata: element.generationMetadata ? {
+      ...element.generationMetadata,
+      ...(typeof element.generationMetadata.sourceElementId === 'string' ? {
+        sourceElementId: idMap.get(element.generationMetadata.sourceElementId) || element.generationMetadata.sourceElementId,
+      } : {}),
+      ...(typeof element.generationMetadata.sourceImageVersionId === 'string' ? {
+        sourceImageVersionId: remapVersion(typeof element.generationMetadata.sourceElementId === 'string' ? element.generationMetadata.sourceElementId : undefined, element.generationMetadata.sourceImageVersionId),
+      } : {}),
+    } : undefined,
     connectorFrom: element.connectorFrom ? idMap.get(element.connectorFrom) || element.connectorFrom : undefined,
     connectorTo: element.connectorTo ? idMap.get(element.connectorTo) || element.connectorTo : undefined,
+    connectorFromVersionId: remapVersion(element.connectorFrom, element.connectorFromVersionId),
+    connectorToVersionId: remapVersion(element.connectorTo, element.connectorToVersionId),
     linkedElements: element.linkedElements?.map((id) => idMap.get(id) || id),
   }));
 

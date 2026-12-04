@@ -84,7 +84,7 @@ export async function refreshCanvasAssetUrls<T>(value: T): Promise<T> {
   collectCanvasAssetUrls(value, urls);
   if (urls.size === 0) return value;
   const values = Array.from(urls);
-  const signed: Record<string, string> = {};
+  const signed: Record<string, string> = Object.create(null);
   for (let offset = 0; offset < values.length; offset += 150) {
     const response = await authedFetch('/api/canvas-assets/sign', {
       method: 'POST',
